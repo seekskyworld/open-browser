@@ -81,9 +81,7 @@ export async function chromiumHost(context) {
     throw extensionError('invalid_input_guard_mode', t("OPEN_BROWSER_INPUT_GUARD must be off, fallback or native."));
   const guarded = guardMode !== 'off';
   const setInputGuard = guarded ? managedInput(context, tab => {
-    void worker().then(host => globalThis.openBrowserInputHint
-      ? evaluateWorker(host, pageId => globalThis.openBrowserInputHint(pageId), tab.id)
-      : undefined).catch(() => {});
+    void worker().then(host => evaluateWorker(host, pageId => globalThis.openBrowserInputHint?.(pageId), tab.id)).catch(() => {});
   }, { allowFallback: guardMode === 'fallback', forceFallback: guardMode === 'fallback' }) : undefined;
   let revision = 0, wakeSync;
   function changed() { revision++; wakeSync?.(); }

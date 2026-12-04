@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { locale, t } from '../../../i18n.mjs';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -50,6 +49,7 @@ async function wakeExisting(root) {
 
 async function startLocalBrowser(root) {
   if (await wakeExisting(root)) return;
+  const { locale } = await import('../../../i18n.mjs');
   const language = process.env.OPEN_BROWSER_LOCALE ? ['--env', 'OPEN_BROWSER_LOCALE=' + locale] : [];
   const appBundle = process.platform === 'darwin' && path.basename(root) === 'app'
     ? path.resolve(root, '../../../')
@@ -86,27 +86,6 @@ function waitLimit() {
   return Number.isFinite(value) ? Math.max(1_000, Math.min(30_000, Math.trunc(value))) : defaultWaitMs;
 }
 
-async function run(node, root, args, input) {
-  return new Promise(resolve => {
-    const child = spawn(node, [path.join(root, 'cli.mjs'), ...args], {
-      cwd: root,
-      env: process.env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-    const stdout = [];
-    const stderr = [];
-    child.stdout.on('data', chunk => stdout.push(chunk));
-    child.stderr.on('data', chunk => stderr.push(chunk));
-    child.once('error', error => resolve({ code: 1, stdout: '', stderr: JSON.stringify({ error: { code: 'CLI_START_FAILED', message: error.message } }) + '\n' }));
-    child.once('close', code => resolve({
-      code: code ?? 1,
-      stdout: Buffer.concat(stdout).toString('utf8'),
-      stderr: Buffer.concat(stderr).toString('utf8'),
-    }));
-    child.stdin.end(input);
-  });
-}
-
 // Only readiness is polled. One SDK client and one deadline cover every probe.
 async function ensureService(root, start = startLocalBrowser, initialError) {
   const { OpenBrowserClient, OpenBrowserError } = await import(pathToFileURL(path.join(root, 'sdk.mjs')).href);
@@ -135,26 +114,22 @@ async function ensureService(root, start = startLocalBrowser, initialError) {
       }
     }
   } catch (cause) {
-    if (signal.aborted) throw new OpenBrowserError('REQUEST_TIMEOUT', t("Timed out waiting for the local service to become ready."));
+    if (signal.aborted) {
+      const { t } = await import('../../../i18n.mjs');
+      throw new OpenBrowserError('REQUEST_TIMEOUT', t("Timed out waiting for the local service to become ready."));
+    }
     throw cause;
   } finally {
     api.close();
   }
 }
 
-async function runSession(node, root, args) {
-  await ensureService(root);
-  const child = spawn(node, [path.join(root, 'cli.mjs'), ...args], {
-    cwd: root,
-    env: process.env,
-    stdio: 'inherit',
-  });
-  const [code] = await once(child, 'close');
-  return code ?? 1;
-}
-
-export async function invoke({ node, root, args, input, start = startLocalBrowser }) {
-  const first = await run(node, root, args, input);
+export async function invoke({ root, args, input = process.stdin, start = startLocalBrowser }) {
+  const { runCli, readParams } = await import(pathToFileURL(path.join(root, 'cli.mjs')).href);
+  let params;
+  // Parse stdin once. A permitted retry receives the original parameters.
+  const run = () => runCli(args, () => params ??= readParams(input));
+  const first = await run();
   if (first.code === 0) return first;
   const errorCode = parseErrorCode(args[0] === '--json' ? first.stdout : first.stderr);
   if (process.env.OPEN_BROWSER_AUTOSTART === '0') return first;
@@ -167,7 +142,7 @@ export async function invoke({ node, root, args, input, start = startLocalBrowse
   } else if (!['SERVICE_UNAVAILABLE', 'not_ready'].includes(errorCode)) return first;
   try { await ensureService(root, start, { code: errorCode }); }
   catch { return first; }
-  return run(node, root, args, input);
+  return run();
 }
 
 async function main() {
@@ -175,24 +150,18 @@ async function main() {
   const args = process.argv.slice(2);
   // Older desktop launchers provide their own package directory as argv[2].
   if (args[0] && path.isAbsolute(args[0]) && await realpath(args[0]).catch(() => null) === path.resolve(root)) args.shift();
-  if (args[0] === 'skill') {
-    if (args.length > 1) throw Object.assign(new Error(t("skill takes no additional arguments.")), { code: 'INVALID_PARAMS' });
-    const { readSkillGuide } = await import('./guide.mjs');
-    process.stdout.write(await readSkillGuide());
-    return;
+  if (args[0] !== 'skill') {
+    const { autoInstallSkillLinks } = await import('../../../skill-links.mjs');
+    await autoInstallSkillLinks({ useCache: true });
+    // Discover configured Skill roots from the caller, then use the packaged
+    // CLI's historical working directory for the profile and credential paths.
+    process.chdir(root);
+    if (process.env.OPEN_BROWSER_STATE_DIR)
+      process.env.OPEN_BROWSER_STATE_DIR = path.resolve(process.env.OPEN_BROWSER_STATE_DIR);
   }
-  const { autoInstallSkillLinks } = await import('../../../skill-links.mjs');
-  await autoInstallSkillLinks({ useCache: true });
-  if (args[0] === 'session') {
-    process.exitCode = await runSession(process.execPath, root, args);
-    return;
-  }
-  const chunks = [];
-  for await (const chunk of process.stdin) chunks.push(chunk);
-  const result = await invoke({ node: process.execPath, root, args, input: Buffer.concat(chunks) });
-  if (result.stdout) process.stdout.write(result.stdout);
-  if (result.stderr) process.stderr.write(result.stderr);
-  process.exitCode = result.code;
+  if (args[0] === 'session') await ensureService(root);
+  const { writeResponse } = await import('../../../cli.mjs');
+  writeResponse(await invoke({ root, args }));
 }
 
 if (import.meta.main ?? (process.argv[1] && await realpath(process.argv[1]).catch(() => null) === fileURLToPath(import.meta.url))) {

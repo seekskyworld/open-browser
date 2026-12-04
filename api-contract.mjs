@@ -40,6 +40,10 @@ const action = {
 };
 const history = {...workspace, after:{type:'integer',minimum:0},limit:{type:'integer',minimum:1,maximum:100}};
 const semanticTarget=object({role:id,name:id,within:object({role:id,name:id})},['role','name']);
+const observationFields = {
+  ...page, includeFrames:{type:'boolean'}, frameControls:{type:'boolean'}, locator:semanticTarget,
+  cursor:id, limit:{type:'integer',minimum:1,maximum:180}, name:id, region,
+};
 const expectedState=object({checked:{enum:[true,false,'mixed']},pressed:{enum:[true,false,'mixed']},
   expanded:{type:'boolean'},selected:{type:'boolean'}},[]);
 const workflowStep={oneOf:[
@@ -84,15 +88,9 @@ const definitions = {
   previewFinish: ['Preview which pages will stay open and which will close. Pass previewId to finishWorkspace to require this plan.',{...workspace,keepPageIds:{type:'array',uniqueItems:true,items:id}}],
   getWorkspace: ['Read workspace control, page availability and extension synchronization. Supply profileId to verify the expected profile.', {...workspace,profileId:id},['workspaceId']],
   openPage: ['Open a page in the workspace.', { ...workspace, url: { type: 'string', format: 'uri' } }],
-  observe: ['Read visible controls. Continue a truncated observation with nextCursor or filter by name or viewport region. After stale_ref, stale_document or user handoff, observe again before acting.', {
-    ...page, includeFrames:{type:'boolean'}, frameControls:{type:'boolean'},
-    locator:object({role:id,name:id,within:object({role:id,name:id})},['role','name']),
-    cursor:id, limit:{type:'integer',minimum:1,maximum:180}, name:id, region,
-  }, Object.keys(page)],
+  observe: ['Read visible controls. Continue a truncated observation with nextCursor or filter by name or viewport region. After stale_ref, stale_document or user handoff, observe again before acting.', observationFields, Object.keys(page)],
   observeAndAct: ['Observe the current page and submit an ordered action batch through one service request. The service binds the actions to the returned document and control generation before queueing them.', {
-    ...page, includeFrames:{type:'boolean'}, frameControls:{type:'boolean'},
-    locator:object({role:id,name:id,within:object({role:id,name:id})},['role','name']),
-    cursor:id, limit:{type:'integer',minimum:1,maximum:180}, name:id, region,
+    ...observationFields,
     operationId:id, waitMs:{type:'integer',minimum:1,maximum:10000}, timeoutMs:{type:'integer',minimum:1,maximum:60000},
     observeAfter:{enum:['full','delta']},
     actions:{type:'array',minItems:1,maxItems:32,items:action},

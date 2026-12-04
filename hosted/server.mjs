@@ -3,6 +3,7 @@ import { chmod, lstat, readFile, unlink } from 'node:fs/promises';
 import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
+import { readBodyText } from '../request-body.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { Directory } from './directory.mjs';
@@ -74,14 +75,7 @@ export async function startCoordinator(directory) {
       if (req.headers.origin !== undefined || !principal || admin !== (principal.id === null)) return fail(403, 'forbidden');
       if (closing || !directoryAPI) return fail(503, 'not_ready');
       try {
-        let size = 0;
-        const chunks = [];
-        for await (const chunk of req) {
-          size += chunk.length;
-          if (size > 256 * 1024) return fail(413, 'request_too_large');
-          chunks.push(chunk);
-        }
-        const frame = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        const frame = JSON.parse(await readBodyText(req, 256 * 1024));
         if (typeof frame?.method !== 'string') return fail(400, 'invalid_request');
         const args = frame.params ?? {};
         if (!args || typeof args !== 'object' || Array.isArray(args)) return fail(400, 'invalid_params');
@@ -93,7 +87,7 @@ export async function startCoordinator(directory) {
         finally { pending.delete(call); }
       } catch (error) {
         const code = typeof error.code === 'string' && /^[a-z_]{1,64}$/i.test(error.code) ? error.code : 'invalid_request';
-        fail(400, code);
+        fail(code === 'request_too_large' ? 413 : 400, code);
       }
     });
     await bind(server, path.join(home, 'control.sock'));

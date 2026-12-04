@@ -1,15 +1,12 @@
 import { t } from "../i18n.mjs";
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { copyFile, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { copyApplication } from './package-assets.mjs';
+import { copyApplication, fileSha256, root } from './package-assets.mjs';
 import { engineExecutable } from '../runtime.mjs';
 import { signBundle, signingIdentity, verifyUpgrade } from './sign.mjs';
 import { isDevelopmentBuild } from '../build-profile.mjs';
 
-const root = fileURLToPath(new URL('../', import.meta.url));
 const archOption = process.argv.findIndex(value => value === '--arch');
 const requestedArch = archOption >= 0 ? process.argv[archOption + 1] : process.env.OPEN_BROWSER_TARGET_ARCH || process.arch;
 const compilerArch = requestedArch === 'x64' ? 'x86_64' : requestedArch;
@@ -30,12 +27,11 @@ await mkdir(out, { recursive: true });
 await mkdir(cache, { recursive: true });
 const filename = 'node-v22.23.5-darwin-' + requestedArch + '.tar.gz';
 const archive = path.join(cache, filename);
-const checksum = async p => createHash('sha256').update(await readFile(p)).digest('hex');
-if ((await checksum(archive).catch(() => '')) !== sums[requestedArch]) {
+if ((await fileSha256(archive).catch(() => '')) !== sums[requestedArch]) {
   const temp = archive + '.' + process.pid;
   execFileSync('curl', ['--fail', '--location', '--retry', '2', '--output', temp,
     'https://nodejs.org/dist/v22.23.5/' + filename], { stdio: 'inherit' });
-  if (await checksum(temp) !== sums[requestedArch]) throw new Error(t('Node archive integrity check failed'));
+  if (await fileSha256(temp) !== sums[requestedArch]) throw new Error(t('Node archive integrity check failed'));
   await rename(temp, archive);
 }
 

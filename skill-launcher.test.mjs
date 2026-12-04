@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -56,7 +56,7 @@ test('Skill retries an undelivered request once and exposes lost replies after s
     await once(server, 'listening');
   };
   const call = (args, params) => invoke({
-    root: process.cwd(), node: process.execPath, args, input: JSON.stringify(params), start,
+    root: process.cwd(), args, input: JSON.stringify(params), start,
   });
 
   const first = await call(['createWorkspace'], { name: 'First' });
@@ -97,7 +97,7 @@ test('Skill retries an undelivered request once and exposes lost replies after s
   assert.deepEqual(JSON.parse((await session()).stdout), {id:1, result:{method:'listWorkspaces'}});
   assert.deepEqual(calls, ['capabilities','capabilities','capabilities','listWorkspaces']);
   const commands = (await readFile(log,'utf8')).trim().split('\n').map(line => JSON.parse(line));
-  assert.deepEqual(commands.map(cmd => cmd.at(-1)), ['session','session']);
+  assert.deepEqual(commands.map(cmd => cmd.at(-1)), ['session']);
 
   behavior = 'hang';
   await assert.rejects(session(), error => JSON.parse(error.stderr).error.code === 'REQUEST_TIMEOUT');
@@ -105,4 +105,56 @@ test('Skill retries an undelivered request once and exposes lost replies after s
   warming = 1;
   options.env.OPEN_BROWSER_AUTOSTART = '0';
   await assert.rejects(session(), error => JSON.parse(error.stderr).error.code === 'not_ready');
+});
+
+test('launching a Skill in another directory preserves profile, token and Skill link paths', async t => {
+  const fixture = await mkdtemp(path.join(tmpdir(), 'ob-cli-paths-'));
+  t.after(() => rm(fixture, {recursive:true, force:true, maxRetries:5}));
+  const app = path.join(fixture, 'package'), caller = path.join(fixture, 'caller');
+  const root = path.resolve('.');
+  await cp(root, app, {recursive:true, filter: file => {
+    const [first, ...rest] = path.relative(root, file).split(path.sep);
+    return !first || ['browser-extension','skills'].includes(first) ||
+      (!rest.length && (first === 'package.json' || (first.endsWith('.mjs') && !first.endsWith('.test.mjs'))));
+  }});
+  await mkdir(caller);
+  const env = {...process.env, HOME:fixture, USERPROFILE:fixture, OPEN_BROWSER_BUILD_PROFILE:'stable',
+    OPEN_BROWSER_PROFILE:'default', OPEN_BROWSER_STATE_DIR:'state', OPEN_BROWSER_AGENT_SKILL_DIRS:'custom',
+    OPEN_BROWSER_AUTO_INSTALL_SKILLS:'1', OPEN_BROWSER_AUTOSTART:'0', OPEN_BROWSER_LOCALE:'en'};
+  delete env.NODE_TEST_CONTEXT;
+  delete env.OPEN_BROWSER_CLIENT_TOKEN_FILE;
+  const exec = promisify(execFile);
+  const {stdout:socket} = await exec(process.execPath, ['--input-type=module','-e',
+    "import {socketPath} from './paths.mjs';process.stdout.write(socketPath)"], {cwd:app,env});
+  await mkdir(path.join(app, 'state'));
+  await writeFile(path.join(app, 'state', 'open-browser-admin.token'), 'admin');
+  const server = createServer(async (req, res) => {
+    let body = '';
+    for await (const part of req) body += part;
+    const method = JSON.parse(body).method;
+    const authorized = (method === 'pair' && req.headers.authorization === 'Bearer admin') ||
+      (method === 'listWorkspaces' && req.headers.authorization === 'Bearer delegated');
+    if (!authorized) return res.writeHead(403).end(JSON.stringify({error:{code:'forbidden'}}));
+    res.end(JSON.stringify({result: method === 'pair' ? {principalId:'fixture',token:'delegated'} : ['fixture']}));
+  });
+  server.listen(socket);
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const launch = (args, params, config = {}) => {
+    const child = exec(process.execPath, args, {cwd:caller, env:{...env, ...config}});
+    child.child.stdin.end(JSON.stringify(params));
+    return child;
+  };
+  const skill = [path.join(app, 'skills/open-browser/scripts/bootstrap.mjs'), app];
+  await launch([...skill, 'admin.pair'], {name:'fixture', tokenFile:'paired.token'});
+  assert.equal(await readFile(path.join(app, 'paired.token'), 'utf8'), 'delegated\n');
+  const read = await launch([...skill, 'listWorkspaces'], {}, {OPEN_BROWSER_CLIENT_TOKEN_FILE:'paired.token'});
+  assert.deepEqual(JSON.parse(read.stdout), ['fixture']);
+  assert.equal(await realpath(path.join(caller, 'custom/open-browser')), await realpath(path.join(app, 'skills/open-browser')));
+  assert.ok(await readFile(path.join(caller, 'state/skill-links.json'), 'utf8'));
+  const direct = await launch([path.join(app, 'cli.mjs'),'listWorkspaces'], {}, {
+    OPEN_BROWSER_STATE_DIR:path.relative(caller, path.join(app, 'state')),
+    OPEN_BROWSER_CLIENT_TOKEN_FILE:path.relative(caller, path.join(app, 'paired.token')),
+  });
+  assert.deepEqual(JSON.parse(direct.stdout), ['fixture']);
 });

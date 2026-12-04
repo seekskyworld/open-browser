@@ -16,6 +16,8 @@ test('OutputStore confines workspace and output paths to UUID segments', async t
   const manifest = await store.publishFile(workspaceId, source, 'result.txt', 'text/plain');
   assert.equal((await store.list(workspaceId))[0].id, manifest.id);
   assert.equal(Buffer.from((await store.read(workspaceId, manifest.id)).data, 'base64').toString(), 'private output');
+  await writeFile(path.join(store.directory(workspaceId,manifest.id),'part-0'), 'short');
+  await assert.rejects(store.read(workspaceId,manifest.id), {code:'output_incomplete'});
   for (const invalid of ['../../other', '../' + randomUUID(), 'workspace', '', randomUUID().toUpperCase()]) {
     await assert.rejects(store.list(invalid), { code: 'output_not_found' });
     await assert.rejects(store.read(invalid, manifest.id), { code: 'output_not_found' });

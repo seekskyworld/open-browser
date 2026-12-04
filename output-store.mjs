@@ -13,10 +13,6 @@ function safeId(value) {
   return value;
 }
 
-function safeWorkspaceId(value) {
-  return safeId(value);
-}
-
 function safePart(value) {
   if (typeof value !== 'string' || !value.length || value.length > 180 || value === '.' || value === '..' ||
       /[\\/\p{Cc}\p{Bidi_Control}]/u.test(value)) fail('output_not_found');
@@ -27,7 +23,7 @@ export class OutputStore {
   constructor(root) { this.root = root; }
 
   directory(workspaceId, outputId) {
-    safeWorkspaceId(workspaceId);
+    safeId(workspaceId);
     safeId(outputId);
     return path.join(this.root, workspaceId, outputId);
   }
@@ -71,20 +67,28 @@ export class OutputStore {
     if (offset > part.bytes) fail('invalid_offset');
     const handle = await open(file, 'r');
     const chunk = Buffer.alloc(Math.min(limit, Math.max(0, part.bytes - offset)));
-    try { await handle.read(chunk, 0, chunk.length, offset); }
+    try {
+      let filled = 0;
+      while (filled < chunk.length) {
+        const { bytesRead } = await handle.read(chunk, filled, chunk.length - filled, offset + filled);
+        if (!bytesRead) fail('output_incomplete');
+        filled += bytesRead;
+      }
+    }
     finally { await handle.close(); }
     const nextOffset = offset + chunk.length < part.bytes ? offset + chunk.length : null;
     return { outputId, part: { ...part }, offset, bytes: chunk.length,
       nextOffset, done: nextOffset === null, data: chunk.toString('base64') };
   }
 
-  async list(workspaceId) {
-    safeWorkspaceId(workspaceId);
-    let entries = [];
+  async list(workspaceId, allowedIds) {
+    safeId(workspaceId);
+    const entries = [];
     for (const outputId of await readdir(path.join(this.root, workspaceId), { withFileTypes: true }).catch(() => [])) {
-      if (!outputId.isDirectory()) continue;
+      if (!outputId.isDirectory() || (allowedIds && !allowedIds.has(outputId.name))) continue;
       try {
         const manifest = JSON.parse(await readFile(path.join(this.root, workspaceId, outputId.name, 'manifest.json'), 'utf8'));
+        if (manifest.id !== outputId.name) continue;
         if (manifest.expiresAt > Date.now()) entries.push(manifest);
         else await rm(path.join(this.root, workspaceId, outputId.name), { recursive: true, force: true });
       } catch {}

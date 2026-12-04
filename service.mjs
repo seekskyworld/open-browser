@@ -1,4 +1,5 @@
 import { locale } from './i18n.mjs';
+import { readBodyText } from './request-body.mjs';
 import { limits } from './api-contract.mjs';
 import path from 'node:path';
 import { TabRecovery, restoreApprovedTabs } from './tab-recovery.mjs';
@@ -57,17 +58,6 @@ function validToken(header, expected) {
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
-async function readRequest(req) {
-  let size = 0;
-  const chunks = [];
-  for await (const chunk of req) {
-    size += chunk.length;
-    if (size > limits.requestBytes) throw new Error('request too large');
-    chunks.push(chunk);
-  }
-  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
-}
-
 function errorCode(error) {
   return typeof error?.code === 'string' && /^[a-z_]{1,64}$/i.test(error.code)
     ? error.code : 'operation_failed';
@@ -117,7 +107,7 @@ export async function startApplication({ headless = false, mode = 'service', onS
       return fail(403, 'forbidden', 'Local client authorization required');
     if (!ready) return fail(503, 'not_ready', 'Service is starting or stopping');
     let input;
-    try { input = await readRequest(req); }
+    try { input = JSON.parse(await readBodyText(req, limits.requestBytes)); }
     catch { return fail(400, 'invalid_request', 'Invalid JSON request or size limit exceeded'); }
     if (!input || typeof input !== 'object' || Array.isArray(input))
       return fail(400, 'invalid_request', 'Expected request object');

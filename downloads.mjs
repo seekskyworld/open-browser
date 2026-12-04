@@ -77,17 +77,19 @@ export class WorkspaceDownloads {
     const destination = path.join(directory,entry.info.filename);
     entry.saving = (async () => {
       const partial = path.join(directory,'.' + randomUUID() + '.part');
+      let savedFile = partial;
       try {
         await mkdir(directory,{recursive:true, mode:0o700});
         await entry.artifact.saveAs(partial);
         await chmod(partial,0o600);
         await rename(partial, destination);
-        entry.info.state = 'kept';
+        savedFile = destination;
         const output = await this.outputs.publishFile(this.workspace.id, destination, entry.info.filename, 'application/octet-stream');
+        entry.info.state = 'kept';
         return {download:{...entry.info},path:destination,output};
       } catch (error) {
-        await rm(partial,{force:true});
-        entry.saving = undefined;
+        try { await rm(savedFile,{force:true}); }
+        finally { entry.saving = undefined; }
         throw error;
       }
     })();

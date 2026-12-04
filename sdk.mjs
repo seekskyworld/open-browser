@@ -58,11 +58,15 @@ const unavailable = () => new OpenBrowserError('SERVICE_UNAVAILABLE', t("Start t
 const responseLost = () => new OpenBrowserError('RESPONSE_LOST', t("The connection closed before a response arrived. Check the request outcome."));
 
 export class OpenBrowserClient {
+  #waitAgent;
+  #lifetime = new AbortController();
+
   constructor(options = {}) {
     const selected = pathsForProfile(options.profileId ?? profileId);
     this.socketPath = options.socketPath ?? selected.socketPath;
     this.tokenPath = options.tokenPath ?? process.env.OPEN_BROWSER_CLIENT_TOKEN_FILE ?? selected.tokenPath;
     this.agent = options.agent ?? new Agent({ keepAlive: true, maxSockets: 4 });
+    this.#waitAgent = options.agent ?? new Agent({ keepAlive: true, maxSockets: 4 });
     const codex = process.env.CODEX_THREAD_ID || process.env.CODEX_SESSION_ID;
     this.agentName = options.agentName ?? (process.env.OPEN_BROWSER_AGENT_NAME?.trim() ||
       (codex ? 'Codex' : options.fallbackName ?? 'SDK'));
@@ -78,7 +82,11 @@ export class OpenBrowserClient {
       throw new OpenBrowserError('TASK_NAME_REQUIRED', t("Supply a non-empty task name when creating an agent workspace."));
     if (['createWorkspace','open'].includes(method) && params.agentName === undefined)
       params = { ...params, agentName: this.agentName };
-    return localRequest(this.socketPath,this.tokenPath,'/v1/call',method,params,this.agent,signal);
+    // A pending receipt, event or handoff can require another client call to finish.
+    const pool = method === 'waitForEvent' || params.waitMs > 0 ? this.#waitAgent : this.agent;
+    const lifetime = this.#lifetime.signal;
+    return localRequest(this.socketPath, this.tokenPath, '/v1/call', method, params, pool,
+      signal ? AbortSignal.any([signal, lifetime]) : lifetime);
   }
   async capabilities(options) {
     try { return await this.call('capabilities', {}, options); }
@@ -148,7 +156,13 @@ export class OpenBrowserClient {
   }
   handOff(workspaceId) { return this.call('handOff', { workspaceId }); }
   closeWorkspace(workspaceId) { return this.call('closeWorkspace', { workspaceId }); }
-  close() { this.agent.destroy(); }
+  close() {
+    // Agent.destroy() closes sockets, but can assign a new one to a queued request.
+    this.#lifetime.abort(responseLost());
+    this.#lifetime = new AbortController();
+    this.agent.destroy();
+    if (this.#waitAgent !== this.agent) this.#waitAgent.destroy();
+  }
 }
 
 export async function localRequest(socket, credentials, endpoint, method, params, agent, signal) {

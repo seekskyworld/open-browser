@@ -115,6 +115,12 @@ test('MCP HTTP authenticates, isolates sessions, and serves queries and cancella
       assert.equal(await finalWait, 'interrupted');
       const deleted = await fetch(url, {method:'DELETE', headers:{authorization:'Bearer test-token', 'mcp-session-id':sessionId}});
       assert.equal(deleted.status, 404);
+      const expired = await fetch(url, {method:'POST', headers:{authorization:'Bearer test-token',
+        'content-type':'application/json', accept:'application/json, text/event-stream', 'mcp-session-id':sessionId},
+        body:JSON.stringify({jsonrpc:'2.0', id:1, method:'initialize',
+          params:{protocolVersion:'2025-03-26', capabilities:{}, clientInfo:{name:'closed',version:'1'}}})});
+      assert.equal(expired.status, 404);
+
     } finally {
       await client.close().catch(() => {});
     }

@@ -124,43 +124,39 @@ async function waitActionable(service, ws, tab, op, el, kind, documentId, genera
     service.notify(ws);
   }
   const deadline = Math.min(Date.now() + 5000, op.deadline ?? Infinity);
-  let obscured = false;
+  const pointerAction = ['click', 'doubleClick', 'hover', 'drag', 'press', 'scroll'].includes(kind);
   while (!op.cancel) {
     ensureBudget(op);
     service.requireControl(ws, generation);
     if (tab.documentId !== documentId) fail('stale_document');
-    const pointerAction = ['click', 'doubleClick', 'hover', 'drag', 'press', 'scroll'].includes(kind);
     if (pointerAction) {
-      // Trial performs Chromium's hit, visibility, enabled and stability checks in
-      // one Playwright call. Avoid separate visibility and enabled RPCs for the
-      // common pointer path.
+      // Background tabs can take over a second to produce consecutive stable frames.
+      // Keep the trial continuous and let handoff abort it immediately.
+      const options = {trial: true, timeout: Math.max(1, deadline - Date.now()), signal: op.controller.signal};
       try {
-        // Bound each trial so a human takeover can drain a blocked click promptly.
-        const timeout = Math.max(1, Math.min(350, deadline - Date.now()));
-        if (kind === 'hover') await el.hover({trial:true, timeout});
-        else await el.click({trial:true, timeout});
+        if (kind === 'hover') await el.hover(options);
+        else await el.click(options);
         return;
       } catch (error) {
-        if (error.name !== 'TimeoutError') throw error;
-        if (!await el.evaluate(node => node.isConnected).catch(() => false)) fail('stale_ref');
         if (op.cancel) fail('operation_cancelled');
-        if (error.message.includes('intercepts pointer events')) obscured = true;
-        if (Date.now() >= deadline) fail(obscured ? 'target_obscured' : 'target_not_actionable');
-        await delay(40, undefined, {signal:op.controller.signal});
-        continue;
+        service.requireControl(ws, generation);
+        if (tab.documentId !== documentId) fail('stale_document');
+        if (!await el.evaluate(node => node.isConnected).catch(() => false)) fail('stale_ref');
+        if (error.name !== 'TimeoutError') throw error;
+        ensureBudget(op);
+        fail(error.message.includes('intercepts pointer events') ? 'target_obscured' : 'target_not_actionable');
       }
     }
     const visible = await el.isVisible();
     if (!visible && await el.evaluate(node => !node.isConnected)) fail('stale_ref');
-    if (visible && !pointerAction && await el.isEditable()) return;
+    if (visible && await el.isEditable()) return;
     if (Date.now() >= deadline) fail('timeout');
     await delay(40, undefined, {signal:op.controller.signal});
   }
   fail('operation_cancelled');
 }
 
-export async function perform(service, ws, tab, { documentId, controlGeneration, actions, observeAfter, observationOptions }, op, { finalize = true } = {}) {
-  const before = tab.lastObservation;
+export async function perform(service, ws, tab, { documentId, controlGeneration, actions, observeAfter, observationOptions }, op, { finalize = true, before = tab.lastObservation } = {}) {
   const receipt = op.receipt;
   if (op.cancel) { receipt.state = 'cancelled'; receipt.phase = 'cancelled'; return; }
   receipt.state = 'running';
@@ -379,7 +375,6 @@ export async function perform(service, ws, tab, { documentId, controlGeneration,
       return;
     }
     receipt.completedSteps++;
-    service.invalidateObservation?.(tab);
     receipt.phase = 'verifying';
     op.dispatched = false;
     service.store.save(ws.owner, ws.id, op.digest, receipt);
@@ -389,7 +384,8 @@ export async function perform(service, ws, tab, { documentId, controlGeneration,
     receipt.phase = 'verifying';
     try {
       service.requireControl(ws, controlGeneration);
-      const after = await service.observe(ws, tab, observationOptions);
+      const after = await service.observe(ws, tab,
+        observationOptions?.cursor && before?.documentId !== tab.documentId ? undefined : observationOptions);
       const comparable = before?.controlGeneration === controlGeneration && before.documentId === after.documentId;
       const payload = observeAfter === 'delta' && comparable ? {delta:observationDelta(before,after)} : {observation:after};
       tab.actionObservation = { operationId: receipt.operationId, generation: controlGeneration,

@@ -1,3 +1,4 @@
+import { readBodyText } from '../request-body.mjs';
 import { locale, t } from '../i18n.mjs';
 import { createServer } from 'node:http';
 import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
@@ -21,16 +22,7 @@ export function reply(res, status, body, type = 'text/plain; charset=utf-8', hea
 export function json(res, status, value) {
   reply(res, status, JSON.stringify(value), 'application/json');
 }
-export async function readBody(req) {
-  const parts = [];
-  let length = 0;
-  for await (const chunk of req) {
-    length += chunk.length;
-    if (length > 65536) throw new Error('request_too_large');
-    parts.push(chunk);
-  }
-  return Buffer.concat(parts).toString('utf8');
-}
+export const readBody = req => readBodyText(req, 65536);
 export async function serve(handler) {
   const server = createServer((req, res) => {
     const authority = host + ':' + server.address().port;

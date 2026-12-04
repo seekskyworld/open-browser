@@ -18,18 +18,32 @@ export function inspectDocument(options = {}) {
     const r=el.getBoundingClientRect();
     return r.right>region.x && r.left<region.x+region.width && r.bottom>region.y && r.top<region.y+region.height;
   }
+  const protectedText='script,style,noscript,input,textarea,select,[contenteditable]';
   function* walk(root,mask) {
-    const stack=[document.createTreeWalker(root,mask | NodeFilter.SHOW_ELEMENT)];
+    const skip = mask === NodeFilter.SHOW_TEXT ? excluded + ',' + protectedText : excluded;
+    const filter = node => node.nodeType === Node.ELEMENT_NODE && node.matches(skip)
+      ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
+    const walker = root => document.createTreeWalker(root, mask | NodeFilter.SHOW_ELEMENT, filter);
+    const stack=[walker(root)];
     while(stack.length) {
-      const node=stack.at(-1).nextNode();
+      const current = stack.at(-1);
+      const node=current.nextNode();
       if(!node) {stack.pop();continue;}
-      if(node.shadowRoot) stack.push(document.createTreeWalker(node.shadowRoot,mask | NodeFilter.SHOW_ELEMENT));
+      // Plain native choices are read through select.options. Rich choices
+      // can contain independent controls or shadow hosts and need the full walk.
+      if (mask === NodeFilter.SHOW_ELEMENT && node instanceof HTMLSelectElement &&
+          !node.querySelector(':not(option,optgroup),[role],[contenteditable]')) {
+        let last = node;
+        while (last.lastChild) last = last.lastChild;
+        current.currentNode = last;
+      }
+      if(node.shadowRoot) stack.push(walker(node.shadowRoot));
       yield node;
     }
   }
   function textWindow(root,limit,offset=0,scoped=false) {
     let content='',position=0;
-    const protectedText='script,style,noscript,input,textarea,select,[contenteditable]';
+    if (root.nodeType === Node.ELEMENT_NODE && composedMatch(root, protectedText)) return {text:'',more:false};
     for(const node of walk(root,NodeFilter.SHOW_TEXT)) {
       if(node.nodeType!==Node.TEXT_NODE) continue;
       const el=node.parentElement || node.getRootNode().host;
@@ -59,9 +73,15 @@ export function inspectDocument(options = {}) {
     const hit=el.getRootNode().elementFromPoint(r.x+r.width/2,r.y+r.height/2);
     return hit && (el===hit || el.contains(hit));
   }) ?? painted.at(-1);
-  if(options.foregroundTarget) {
+  const target = options.foregroundTarget ?? options.frameOwner;
+  if (target) {
+    if (options.frameOwner) {
+      if (!visible(target)) return false;
+      const sandbox = target.getAttribute('sandbox');
+      if (sandbox !== null && !sandbox.split(/\s+/).includes('allow-same-origin')) return false;
+    }
     if(!front) return true;
-    for(let node=options.foregroundTarget;node;node=node.assignedSlot || node.parentElement || node.getRootNode().host)
+    for(let node=target;node;node=node.assignedSlot || node.parentElement || node.getRootNode().host)
       if(node===front) return true;
     return false;
   }
@@ -185,9 +205,6 @@ export function inspectDocument(options = {}) {
     else if (el.matches('button,[role="button"],input[type="submit"],input[type="button"]')) role = 'button';
     else if (el.matches('select')) role = 'combobox';
     else if (['checkbox', 'radio'].includes(type)) role = type;
-    const labels = Array.from(el.labels || []).filter(visible).map(label => visibleText(label, 160)).join(' ');
-    const caption = visibleText(el, 160);
-    const submitText = el.matches('input[type="submit"],input[type="button"]') ? el.value : '';
     let referenced = '';
     for (const id of (el.getAttribute('aria-labelledby') || '').match(/\S+/g) || []) {
       const label = el.getRootNode().getElementById(id);
@@ -196,10 +213,19 @@ export function inspectDocument(options = {}) {
       if (part) referenced += (referenced ? ' ' : '') + part;
       if (referenced.length >= 160) break;
     }
-    const name = referenced || el.getAttribute('aria-label') || labels || caption || submitText
-      || el.getAttribute('placeholder') || el.getAttribute('name') || role;
-    const choices = role === 'combobox' && el.options ? Array.from(el.options).slice(0, 64)
-      .map(option => ({ label: option.label.slice(0, 160), value: option.value.slice(0, 256) })) : undefined;
+    const name = referenced || el.getAttribute('aria-label') ||
+      Array.from(el.labels || []).filter(visible).map(label => visibleText(label, 160)).join(' ') ||
+      visibleText(el, 160) || (el.matches('input[type="submit"],input[type="button"]') && el.value) ||
+      el.getAttribute('placeholder') || el.getAttribute('name') || role;
+    let choices;
+    if (role === 'combobox' && el.options) {
+      choices = [];
+      for (const option of el.options) {
+        if (composedMatch(option, excluded) || option.querySelector(excluded)) continue;
+        choices.push({label:option.label.slice(0,160), value:option.value.slice(0,256)});
+        if (choices.length === 64) break;
+      }
+    }
     add(el,{ role, name: name.trim().slice(0,160), ...stateOf(el), ...(choices && {options:choices}) });
   }
   const textOffset=options.textOffset===undefined?0:options.textOffset;
@@ -218,6 +244,8 @@ export function inspectDocument(options = {}) {
   const match=locator ? {status:matchCount===1?'unique':matchCount?'ambiguous':'missing',count:matchCount,candidates} : undefined;
   const summary={text,details,next,origin:self.origin,textWindowInfo,foreground,...(match && {match})};
   if (options.summaryOnly) return summary;
+  if (options.reuseIfSame) return nodes.length === options.previousNodes.length &&
+    nodes.every((node, i) => node === options.previousNodes[i]) ? summary : null;
   if (!options.previousNodes) return {nodes,summary};
   // Match the DOM objects themselves. Reordering or duplicate labels cannot
   // redirect an old ref to a replacement element.
@@ -270,15 +298,7 @@ export async function frameAllowed(frame,origins) {
         url.username || url.password || !origins.has(url.origin)) return false;
     const owner=await child.frameElement();
     try {
-      if(!await child.parentFrame().evaluate(inspectDocument,{foregroundTarget:owner})) return false;
-      const sandbox=await owner.getAttribute('sandbox');
-      if(sandbox!==null && !sandbox.split(/\s+/).includes('allow-same-origin')) return false;
-      if(!await owner.evaluate(node=>{
-        if(!node.checkVisibility({visibilityProperty:true,opacityProperty:true}) || !node.getClientRects().length) return false;
-        for(let el=node;el;el=el.assignedSlot || el.parentElement || el.getRootNode().host)
-          if(el.matches('[inert],[aria-hidden="true" i],[data-open-browser-private]')) return false;
-        return true;
-      })) return false;
+      if (!await child.parentFrame().evaluate(inspectDocument, {frameOwner:owner})) return false;
     } finally { await owner.dispose().catch(()=>{}); }
   }
   return true;

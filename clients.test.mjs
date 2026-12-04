@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:http';
+import { Agent, createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { setImmediate } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -32,6 +33,7 @@ test('SDK, CLI and stdio MCP share the authenticated API and isolate host contro
     "import {socketPath,tokenPath} from './paths.mjs';console.log(JSON.stringify({socketPath,tokenPath}));",
   ], { cwd: projectDir, env, encoding: 'utf8' }));
   const calls = [];
+  const eventWaits = new Map();
   const server = createServer(async (req, res) => {
     assert.equal(req.url, '/v1/call');
     assert.equal(req.method, 'POST');
@@ -40,6 +42,14 @@ test('SDK, CLI and stdio MCP share the authenticated API and isolate host contro
     for await (const chunk of req) body += chunk;
     const call = JSON.parse(body);
     calls.push(call);
+    if (call.method === 'waitForEvent') {
+      eventWaits.set(call.params.pageId, res);
+      if (eventWaits.size === 8) {
+        for (const [pageId, response] of eventWaits)
+          response.end(JSON.stringify({result:{pageId}}));
+      }
+      return;
+    }
     const reply = call.method === 'getOperation'
       ? { error: { code: 'NOT_FOUND', message: '找不到此操作。' } }
       : { result: { echo: call } };
@@ -138,6 +148,10 @@ test('SDK, CLI and stdio MCP share the authenticated API and isolate host contro
     const cliFailure = await runCli('getOperation', { workspaceId: 'workspace', operationId: 'missing' }, env);
     assert.equal(cliFailure.status, 1);
     assert.equal(JSON.parse(cliFailure.errors).error.code, 'NOT_FOUND');
+    const pages = Array.from({length:8}, (_, index) => 'page-' + index);
+    const notifications = await Promise.all(pages.map(pageId => mcp.callTool({name:'waitForEvent',
+      arguments:{workspaceId:'work', pageId, kind:'dialog', after:0}}, undefined, {timeout:3000})));
+    assert.deepEqual(notifications.map(result => JSON.parse(result.content[0].text).pageId), pages);
   } finally {
     await mcp.close();
     if (server.listening) {
@@ -234,5 +248,72 @@ test('observeAndAct submits one bounded request and getOperation can wait for it
       await new Promise(resolve => server.close(resolve));
     }
     await rm(dir, {recursive:true,force:true});
+  }
+});
+
+
+test('SDK queries and cancellations reach the service while four receipt waits are outstanding', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'ob-pool-'));
+  const { socketPath, tokenPath } = JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e',
+    "import {socketPath,tokenPath} from './paths.mjs';console.log(JSON.stringify({socketPath,tokenPath}));"],
+    {cwd:projectDir, env:{...process.env, OPEN_BROWSER_STATE_DIR:dir}, encoding:'utf8'}));
+  const held = new Map();
+  const server = createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    const {method, params} = JSON.parse(body);
+    if (method === 'getOperation' && params.waitMs) {
+      held.set(params.operationId, res);
+      server.emit('held', params.operationId);
+    } else {
+      res.end(JSON.stringify({result:{method, waiting:held.size}}));
+    }
+  });
+  const api = new OpenBrowserClient({socketPath, tokenPath});
+  const injected = new Agent({keepAlive:true, maxSockets:1});
+  const custom = new OpenBrowserClient({socketPath, tokenPath, agent:injected});
+  const signal = AbortSignal.timeout(5000);
+  try {
+    await mkdir(path.dirname(tokenPath), {recursive:true});
+    await writeFile(tokenPath, 'agent\n', {mode:0o600});
+    server.listen(socketPath);
+    await once(server, 'listening');
+
+    const polls = [];
+    for (let i = 0; i < 4; i++) {
+      const active = once(server, 'held', {signal});
+      polls.push(api.getOperation('w', String(i), {waitMs:10000}));
+      await active;
+    }
+    const drained = Promise.allSettled(polls);
+    for (const method of ['listWorkspaces', 'cancelOperation', 'getOperation']) {
+      const params = method === 'listWorkspaces' ? {} : {workspaceId:'w', operationId:'0'};
+      assert.deepEqual(await api.call(method, params, {signal}), {method, waiting:4});
+    }
+
+    const excess = api.getOperation('w', 'queued', {waitMs:10000});
+    const rejected = assert.rejects(excess, {code:'RESPONSE_LOST'});
+    api.close();
+    await rejected;
+    assert.ok((await drained).every(outcome => outcome.status === 'rejected'));
+    assert.equal(held.has('queued'), false);
+
+    // A caller-supplied pool serves both kinds of requests and controls its own concurrency.
+    const active = once(server, 'held', {signal});
+    const poll = custom.getOperation('w', 'custom', {waitMs:10000});
+    const pollClosed = assert.rejects(poll, {code:'RESPONSE_LOST'});
+    await active;
+    const read = custom.listWorkspaces();
+    const readClosed = assert.rejects(read, {code:'RESPONSE_LOST'});
+    while (!Object.keys(injected.requests).length) await setImmediate(undefined, {signal});
+    custom.close();
+    await Promise.all([pollClosed, readClosed]);
+    assert.equal((await custom.listWorkspaces()).method, 'listWorkspaces');
+  } finally {
+    api.close();
+    custom.close();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    await rm(dir, {recursive:true, force:true});
   }
 });

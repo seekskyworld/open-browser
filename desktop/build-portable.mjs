@@ -1,10 +1,9 @@
 import { t } from '../i18n.mjs';
 import { execFileSync } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { chmod, copyFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { copyApplication, root } from './package-assets.mjs';
+import { copyApplication, fileSha256, root } from './package-assets.mjs';
 
 const platforms = {
   'linux-x64': { chrome: 'linux64', executable: 'chrome', node: 'linux-x64.tar.xz',
@@ -29,18 +28,13 @@ await mkdir(output, { recursive: true });
 const python = process.platform === 'win32' ? 'python' : 'python3';
 const pythonArchive = (...args) => execFileSync(python, [path.join(root, 'desktop/portable-archive.py'), ...args], { stdio: 'inherit' });
 
-async function digest(file) {
-  const hash = createHash('sha256');
-  for await (const chunk of createReadStream(file)) hash.update(chunk);
-  return hash.digest('hex');
-}
 async function cached(name, url, sum) {
   const file = path.join(cache, name);
-  if (await digest(file).catch(() => '') === sum) return file;
+  if (await fileSha256(file).catch(() => '') === sum) return file;
   const tmp = file + '.' + randomUUID();
   try {
     execFileSync(process.platform === 'win32' ? 'curl.exe' : 'curl', ['--fail', '--location', '--retry', '2', '--output', tmp, url], { stdio: 'inherit' });
-    if (await digest(tmp) !== sum) throw new Error('SHA-256 mismatch: ' + name);
+    if (await fileSha256(tmp) !== sum) throw new Error('SHA-256 mismatch: ' + name);
     await rename(tmp, file);
     return file;
   } finally { await rm(tmp, { force: true }); }
@@ -90,7 +84,7 @@ try {
   const name = folder + (windows ? '.zip' : '.tar.gz'), archive = path.join(staging, name);
   if (windows) pythonArchive('pack', bundle, archive);
   else execFileSync('tar', ['--no-xattrs', '-czf', archive, '-C', staging, folder], { env: { ...process.env, COPYFILE_DISABLE: '1' } });
-  const hash = await digest(archive);
+  const hash = await fileSha256(archive);
   await rename(archive, path.join(output, name));
   await writeFile(path.join(output, name + '.sha256'), hash + '  ' + name + '\n');
   console.log(path.join(output, name), hash);

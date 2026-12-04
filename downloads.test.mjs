@@ -98,6 +98,15 @@ test('two Chromium workspaces download distinct PDFs with the same filename, ret
   await assert.rejects(viewer.call('cancelDownload',entry(a,first.downloadId)),{code:'forbidden'});
   await assert.rejects(localRequest(socketPath,tokenPath,'/v1/call','keepDownload',entry(a,first.downloadId)),{code:'forbidden'});
 
+  const { OutputStore } = await import('./output-store.mjs');
+  t.mock.method(OutputStore.prototype, 'publishFile', async () => {
+    throw Object.assign(new Error('Output volume unavailable'), {code:'output_unavailable'});
+  }, {times:1});
+  await assert.rejects(app.hostCall('keepDownload',entry(a,first.downloadId)), {code:'output_unavailable'});
+  assert.equal((await get(a))[0].state, 'ready');
+  await assert.rejects(stat(path.join(state,'open-browser-deliveries',a.workspaceId,first.downloadId,first.filename)),
+    {code:'ENOENT'});
+
   const ui = await app.sharedContext.newPage();
   await ui.goto('chrome-extension://'+extensionId+'/popup.html');
   await ui.locator('#workspaces').selectOption(a.workspaceId);

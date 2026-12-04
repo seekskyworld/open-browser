@@ -131,6 +131,38 @@ test('workspace observation and scoped network permissions in Chromium', async t
   await t.test('wait rejects an oversized timeout before submission', async () => {
     await assert.rejects(act(await snapshot(), [{kind:'wait',text:'x',timeoutMs:10001}]),{code:'invalid_actions'});
   });
+  await t.test('handoff cancels an active pointer trial before a covered target can receive input', async () => {
+    const view = await snapshot();
+    const tab = service.workspaces.get(ws.workspaceId).pages.get(handle.pageId);
+    const ref = view.elements.find(el => el.name === 'Next').ref;
+    await tab.page.evaluate(() => {
+      const cover = document.createElement('aside');
+      cover.style.cssText = 'position:fixed;inset:0;z-index:9999';
+      document.body.append(cover);
+      document.querySelector('button').addEventListener('click', () => { document.title = 'unexpected click'; }, {once:true});
+    });
+    const button = tab.refs.get(ref);
+    const click = button.click.bind(button);
+    const started = Promise.withResolvers();
+    button.click = options => {
+      const result = click(options);
+      if (options.trial) started.resolve(options.signal);
+      return result;
+    };
+    const operation = {...handle, documentId:view.documentId, controlGeneration:view.controlGeneration,
+      operationId:'covered-button', actions:[{kind:'click',ref}]};
+    await call('act', operation);
+    const signal = await Promise.race([started.promise, service.workspaces.get(ws.workspaceId).tail]);
+    assert.ok(signal instanceof AbortSignal);
+    await call('takeControl', handle);
+    assert.equal(signal.aborted, true);
+    await tab.page.locator('aside').evaluate(el => el.remove());
+    const receipt = await call('getOperation', operation);
+    assert.equal(receipt.state, 'cancelled');
+    assert.equal(receipt.completedSteps, 0);
+    assert.notEqual(await tab.page.title(), 'unexpected click');
+    await call('returnToAgent', {workspaceId:ws.workspaceId});
+  });
   await t.test('a past action snapshot cannot be read after human takeover', async () => {
     const view = await snapshot();
     const result = await act(view,[{kind:'wait',text:'Ready'}],'full');

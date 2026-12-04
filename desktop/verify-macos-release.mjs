@@ -1,24 +1,8 @@
 import { t } from "../i18n.mjs";
-import { execFileSync, spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { access, readFile } from 'node:fs/promises';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-
-const root = fileURLToPath(new URL('../', import.meta.url));
-const defaultApp = path.join(root, 'dist', 'open-browser.app');
-
-function commandPath(name, fallback) {
-  try {
-    return execFileSync('/usr/bin/xcrun', ['--find', name], { encoding: 'utf8' }).trim();
-  } catch {
-    return fallback;
-  }
-}
-
-function run(command, args) {
-  execFileSync(command, args, { stdio: 'inherit' });
-}
+import { fileSha256 } from './package-assets.mjs';
+import { assessRelease, releasePaths, run } from './macos-archive.mjs';
 
 async function main() {
   if (process.argv.includes('--help') || process.argv.includes('-h')) {
@@ -26,7 +10,7 @@ async function main() {
     return;
   }
   if (process.platform !== 'darwin') throw new Error(t("Run macOS release verification on a Mac."));
-  const app = path.resolve(process.argv[2] || process.env.OPEN_BROWSER_APP_PATH || defaultApp);
+  const { app, zip, dmg } = releasePaths(process.argv.slice(2), { verify: true });
   await access(app);
   if (!app.endsWith('.app')) throw new Error(t("Select an .app bundle for verification."));
   run('/usr/bin/codesign', ['--verify', '--strict', '--deep', '--verbose=2', app]);
@@ -35,25 +19,16 @@ async function main() {
   const signatureDetails = details.stdout + details.stderr;
   if (!/CodeDirectory.*\bruntime\b/.test(signatureDetails))
     throw new Error(t("The application requires Hardened Runtime."));
-  const stapler = commandPath('stapler', '/usr/bin/xcrun');
-  run(stapler, stapler === '/usr/bin/xcrun' ? ['stapler', 'validate', app] : ['validate', app]);
-  run(commandPath('spctl', '/usr/sbin/spctl'), ['--assess', '--type', 'execute', '--verbose=4', app]);
-
-  const appArch = app.endsWith('-x64.app') ? 'x64' : app.endsWith('-arm64.app') ? 'arm64' : process.env.OPEN_BROWSER_TARGET_ARCH || process.arch;
-  const zipArg = process.argv.indexOf('--zip');
-  const dmgArg = process.argv.indexOf('--dmg');
-  const zip = zipArg >= 0 ? process.argv[zipArg + 1] : process.env.OPEN_BROWSER_NOTARY_ZIP || path.join(path.dirname(app), `open-browser-macos-${appArch}.zip`);
-  const dmg = dmgArg >= 0 ? process.argv[dmgArg + 1] : process.env.OPEN_BROWSER_NOTARY_DMG || path.join(path.dirname(app), `open-browser-macos-${appArch}.dmg`);
+  run('/usr/bin/xcrun', ['stapler', 'validate', app]);
+  assessRelease(app);
   run('/usr/bin/codesign', ['--verify', '--strict', dmg]);
-  run(stapler, stapler === '/usr/bin/xcrun' ? ['stapler', 'validate', dmg] : ['validate', dmg]);
-  run(commandPath('spctl', '/usr/sbin/spctl'), ['--assess', '--type', 'open', '--context', 'context:primary-signature', '--verbose=4', dmg]);
+  run('/usr/bin/xcrun', ['stapler', 'validate', dmg]);
+  assessRelease(dmg, true);
   for (const [kind, file] of [['ZIP', zip], ['DMG', dmg]]) {
     try {
-      await access(file);
       const checksumFile = file + '.sha256';
-      await access(checksumFile);
       const expected = (await readFile(checksumFile, 'utf8')).trim().split(/\s+/)[0];
-      const actual = createHash('sha256').update(await readFile(file)).digest('hex');
+      const actual = await fileSha256(file);
       if (expected !== actual) throw new Error(t("{0} SHA-256 mismatch: {1}", kind, file));
       console.log(`${file}\nSHA-256 ${actual}`);
     } catch (error) {

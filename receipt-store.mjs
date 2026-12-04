@@ -89,6 +89,15 @@ export class ReceiptStore {
     return {records:rows.slice(0,limit), nextObjectCursor:rows.length > limit ? rows[limit-1].rowid : null};
   }
 
+  outputIds(owner, workspace, outputId) {
+    const sql = "SELECT id FROM recovery_objects WHERE owner=? AND workspace=? AND kind='output' AND expires>?";
+    const params = [owner, workspace, Date.now()];
+    const rows = outputId === undefined
+      ? this.db.prepare(sql).all(...params)
+      : this.db.prepare(sql + ' AND id=?').all(...params, outputId);
+    return new Set(rows.map(row => row.id));
+  }
+
   get(owner, workspace, id) {
     if (typeof workspace !== 'string' || typeof id !== 'string') return null;
     const row = this.read.get(owner, workspace, id, Date.now());
@@ -103,6 +112,21 @@ export class ReceiptStore {
       .all(owner, workspace, after, Date.now(), limit + 1);
     return { operations: rows.slice(0, limit).map(row => JSON.parse(row.data)),
       nextCursor: rows.length > limit ? rows[limit - 1].rowid : null };
+  }
+
+  operationSummary(owner, workspace) {
+    const now = Date.now();
+    const {count} = this.db.prepare('SELECT COUNT(*) AS count FROM receipts WHERE owner=? AND workspace=? AND expires>?')
+      .get(owner, workspace, now);
+    // An existing operation can finish after a later-created one within the
+    // same millisecond. Every save appends an ordered event in its transaction.
+    const last = count && (this.db.prepare(`SELECT r.data FROM events AS e JOIN receipts AS r
+      ON r.owner=e.owner AND r.workspace=e.workspace AND r.operation=e.operationId
+      WHERE e.owner=? AND e.workspace=? AND e.kind IN ('operation','dispatch') AND r.expires>?
+      ORDER BY e.sequence DESC LIMIT 1`).get(owner, workspace, now)
+      ?? this.db.prepare('SELECT data FROM receipts WHERE owner=? AND workspace=? AND expires>? ORDER BY expires DESC,rowid DESC LIMIT 1')
+        .get(owner, workspace, now));
+    return {operationCount: count, recentOperation: last ? JSON.parse(last.data) : null};
   }
 
   save(owner, workspace, digest, receipt, inflight = false) {

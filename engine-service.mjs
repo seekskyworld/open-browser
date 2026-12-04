@@ -17,7 +17,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { ReceiptStore } from './receipt-store.mjs';
 import { DesktopFrames, enqueueHuman, navigatePage, pageInput, pageLocation, refreshTitle, releaseInput } from './desktop-page.mjs';
-import { privacyCapabilities } from './privacy-config.mjs';
+import { privacyCapabilities, redactSensitiveText } from './privacy-config.mjs';
 import { buildProfile } from './build-profile.mjs';
 import path from 'node:path';
 import { stateDir } from './paths.mjs';
@@ -50,14 +50,14 @@ function observationText(ws,text,window) {
     if(!hidden[i]) clean+=text[i];
     else if(!i || !hidden[i-1]) clean+='[redacted]';
   }
-  return clean;
+  return redactSensitiveText(clean);
 }
 
 const statusQueries = new Set(['getWorkspace', 'visualStatus', 'listDownloads', 'listOutputs', 'readOutput',
   'listUploads', 'getOperation', 'diagnoseOperation', 'listOperations', 'listEvents', 'eventCursor',
   'waitForEvent', 'getRecoverySummary']);
 
-const observationScopeKeys = Object.freeze(['name', 'region', 'locator', 'limit', 'frameControls', 'includeFrames']);
+const observationScopeKeys = Object.freeze(['name', 'region', 'locator', 'limit', 'frameControls', 'includeFrames', 'cursor']);
 
 function observationScope(params = {}) {
   const scope = {};
@@ -114,34 +114,6 @@ export class BrowserService {
       for (const resume of ws.controlWaiters || []) resume();
     }
     this.notifier.notify(ws);
-  }
-
-  invalidateObservation(tab) {
-    if (tab) tab.observationCache = undefined;
-  }
-
-  async observationRevision(tab) {
-    try {
-      return await tab.page.evaluate(() => {
-        const key = '__openBrowserObservationRevision';
-        if (!Number.isSafeInteger(window[key])) {
-          window[key] = 1;
-          const ignored = node => node?.closest?.('[data-open-browser-activity],[data-open-browser-target],[data-open-browser-agent-cursor],[data-open-browser-label]');
-          const observer = new MutationObserver(records => {
-            if (records.some(record => {
-              if (record.type === 'attributes' && ignored(record.target)) return false;
-              if (record.type === 'childList' && [...record.addedNodes, ...record.removedNodes].every(ignored)) return false;
-              return true;
-            })) window[key]++;
-          });
-          observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
-          Object.defineProperty(window, '__openBrowserObservationObserver', { value: observer, configurable: true });
-        }
-        return window[key];
-      });
-    } catch {
-      return null;
-    }
   }
 
   notifyTarget(ws, tab, el, documentId, controlGeneration, origin, actionKind = 'action') {
@@ -223,14 +195,11 @@ export class BrowserService {
       fail('profile_mismatch');
     const ws = this.workspaces.get(params.workspaceId);
     if (!ws || ws.owner !== clientId) {
-      if (['listOutputs', 'readOutput'].includes(method)) {
-        const {records} = this.store.recoveryObjects(clientId, params.workspaceId, 0, 100);
-        const known = records.some(record => record.kind === 'output' &&
-          (method === 'listOutputs' || record.id === params.outputId));
-        if (known) {
-          return method === 'listOutputs' ? this.outputs.list(params.workspaceId) :
-            this.outputs.read(params.workspaceId, params.outputId, params);
-        }
+      if (method === 'listOutputs' || method === 'readOutput') {
+        const ids = this.store.outputIds(clientId, params.workspaceId, method === 'readOutput' ? params.outputId : undefined);
+        if (method === 'readOutput' && ids.has(params.outputId))
+          return this.outputs.read(params.workspaceId, params.outputId, params);
+        if (method === 'listOutputs' && ids.size) return this.outputs.list(params.workspaceId, ids);
       }
       const past = this.store.get(clientId, params.workspaceId, params.operationId);
       if (past && method === 'getOperation') return past.receipt;
@@ -404,7 +373,11 @@ export class BrowserService {
           if (ws.mode === 'agent' && tab?.dialog?.info.operationId === op.receipt.operationId) discardDialog(tab);
           op.cancel = true;
           op.controller?.abort();
-          if (op.receipt.state === 'queued') op.receipt.state = 'cancelled';
+          if (op.receipt.state === 'queued') {
+            op.receipt.state = 'cancelled';
+            op.receipt.phase = 'cancelled';
+            this.store.save(ws.owner, ws.id, op.digest, op.receipt);
+          }
           this.notify(ws);
         }
         return this.waitReceipt(ws, op, params.waitMs);
@@ -561,7 +534,6 @@ export class BrowserService {
       tab.title = '';
       ws.securityChallenge = null;
       tab.documentId = randomUUID();
-      this.invalidateObservation(tab);
       clearRefs(tab);
       this.notify(ws);
       if (tab.heldKeys.size || tab.heldButtons.size)
@@ -573,6 +545,7 @@ export class BrowserService {
       try {
         if (response.request().resourceType() !== 'document') return;
         const headers = await response.allHeaders();
+        if (ws.pages.get(tab.id) !== tab || page.isClosed()) return;
         const mitigated = headers['cf-mitigated']?.toLowerCase() === 'challenge';
         const cloudflare = headers.server?.toLowerCase().includes('cloudflare');
         if (!mitigated && !(cloudflare && response.status() >= 403)) return;
@@ -580,8 +553,7 @@ export class BrowserService {
         if (!url || !['http:', 'https:'].includes(url.protocol)) return;
         ws.securityChallenge = { provider: 'cloudflare', origin: url.origin,
           status: response.status(), detectedAt: Date.now() };
-        this.store.event(ws.owner, ws.id, 'security', 'human_verification_required', null,
-          { pageId: tab.id, origin: url.origin, status: response.status() });
+        this.store.event(ws.owner, ws.id, 'security', 'human_verification_required', null, null, {pageId:tab.id});
         this.notify(ws);
       } catch { /* A closing page cannot change the workspace state. */ }
     };
@@ -653,6 +625,7 @@ export class BrowserService {
     const lane = job?.pageId || (job?.kind === 'openPage' ? Symbol() : 'workspace');
     const previous = ws.lanes.get(lane) || Promise.resolve();
     const result = previous.then(() => this.slots.run(ws.id, async () => {
+      if (job?.receipt.state === 'cancelled') return;
       this.requireControl(ws, generation);
       if (job?.deadline !== undefined && Date.now() >= job.deadline) fail('run_timeout');
       if (job?.receipt.state === 'queued') {
@@ -831,7 +804,6 @@ export class BrowserService {
     const key = target + '\n' + credentialRef;
     if (ws.credentials.size >= 128 && !ws.credentials.has(key)) fail('credential_limit');
     ws.credentials.set(key, value);
-    for (const tab of ws.pages.values()) this.invalidateObservation(tab);
     for (const [pageId, request] of ws.credentialRequests) {
       if (request.origin === target && request.credentialRef === credentialRef)
         ws.credentialRequests.delete(pageId);
@@ -844,13 +816,14 @@ export class BrowserService {
     const { documentId } = tab;
     const generation = ws.generation;
     this.requireControl(ws, generation);
-    requirePageOrigin(ws, tab);
-    const text = await tab.page.evaluate(inspectDocument, true);
+    const origin = requirePageOrigin(ws, tab);
+    const padding = Math.max(0, ...Array.from(ws.credentials.values(), value => value.length - 1));
+    const result = await tab.page.evaluate(inspectDocument, {textOnly:true, origins:[origin], padding});
     this.requireControl(ws, generation);
-    if (documentId !== tab.documentId) fail('stale_observation');
-    requirePageOrigin(ws, tab);
+    if (!result || documentId !== tab.documentId || ws.pages.get(tab.id) !== tab || tab.page.isClosed() ||
+        requirePageOrigin(ws,tab) !== origin) fail('stale_observation');
     return { workspaceId: ws.id, pageId: tab.id, observationId: randomUUID(), documentId, controlGeneration: generation,
-      text: redact(ws, text) };
+      text: observationText(ws, result.text, result.textWindowInfo) };
   }
 
   async observeFrameControls(ws,tab,options,offsets,readOnly,check) {
@@ -974,13 +947,6 @@ export class BrowserService {
     options.padding=Math.max(0,...Array.from(ws.credentials.values(),v=>v.length-1));
     requirePageOrigin(ws,tab);
     const documentId=tab.documentId,controlGeneration=ws.generation,frameRevision=tab.frameRevision;
-    const cacheable = !readOnly && !request.cursor && !request.name && !request.region && !request.locator &&
-      !request.includeFrames && !request.frameControls && request.limit === 180;
-    const revision = cacheable ? await this.observationRevision(tab) : null;
-    if (cacheable && revision !== null && tab.observationCache?.documentId === documentId &&
-        tab.observationCache.controlGeneration === controlGeneration && tab.observationCache.revision === revision) {
-      return { ...tab.observationCache.payload, observationId: randomUUID(), blockedRequests: blockedRequests(tab.page) };
-    }
     const check=()=>{
       this.requireControl(ws,controlGeneration);
       requirePageOrigin(ws,tab);
@@ -992,9 +958,6 @@ export class BrowserService {
     if (readOnly) {
       const {text,details,match,foreground,next,textWindowInfo}=await this.readOnlyObserver(tab,[...ws.origins],options);
       check();
-      this.requireControl(ws, controlGeneration);
-      requirePageOrigin(ws, tab);
-      if (tab.documentId !== documentId || ws.pages.get(tab.id) !== tab || tab.page.isClosed()) fail('stale_observation');
       return { workspaceId: ws.id, pageId: tab.id, observationId: randomUUID(), documentId, controlGeneration, text:observationText(ws,text,textWindowInfo),
         elements:details.map(({role,name,options,...state})=>({role,name:redact(ws,name),...state})),
         ...(foreground && {foreground:{...foreground,name:redact(ws,foreground.name)}}), ...observationMatch(ws,match), ...this.continuation(tab,ws,true,request,next,frameResult?.next),
@@ -1005,11 +968,20 @@ export class BrowserService {
     const previousNodes = tab.observedNodes;
     let snapshot,nodes,freshNodes,handles;
     try {
-      snapshot=await tab.page.evaluateHandle(inspectDocument,{...options,previousNodes});
-      const {text,details,match,foreground,previousIndices,next,textWindowInfo}=await snapshot.evaluate(result=>result.summary);
-      nodes = await snapshot.getProperty('nodes');
-      if (previousNodes) freshNodes = await snapshot.getProperty('freshNodes');
-      handles = await (freshNodes ?? nodes).getProperties();
+      const settings = {...options, origins:[...ws.origins], previousNodes};
+      // A page can change CSS, form properties or a shadow tree without mutating
+      // the main document. Always read fresh semantics, reusing only DOM identity.
+      const reused = previousNodes && await tab.page.evaluate(inspectDocument, {...settings, reuseIfSame:true});
+      let summary = reused;
+      if (!reused) {
+        snapshot = await tab.page.evaluateHandle(inspectDocument, settings);
+        summary = await snapshot.evaluate(result => result?.summary);
+        if (!summary) fail('origin_denied');
+        nodes = await snapshot.getProperty('nodes');
+        if (previousNodes) freshNodes = await snapshot.getProperty('freshNodes');
+        handles = await (freshNodes ?? nodes).getProperties();
+      }
+      const {text,details,match,foreground,previousIndices,next,textWindowInfo} = summary;
       requirePageOrigin(ws, tab);
       if (tab.documentId !== documentId || ws.mode !== 'agent' || ws.generation !== controlGeneration ||
           ws.pages.get(tab.id) !== tab || tab.page.isClosed() || previousNodes !== tab.observedNodes) fail('stale_observation');
@@ -1017,7 +989,7 @@ export class BrowserService {
       check();
       const nextRefs = new Map();
       const elements = details.map(({role, name, options,...state}, index) => {
-        const existing = priorRefs[previousIndices?.[index]];
+        const existing = priorRefs[reused ? index : previousIndices?.[index]];
         const ref = existing ?? randomUUID();
         const element = existing ? tab.refs.get(existing) : handles.get(String(index))?.asElement();
         if (!element || nextRefs.has(ref)) fail('stale_observation');
@@ -1034,17 +1006,16 @@ export class BrowserService {
       clearFrameRefs(tab);
       if(frameResult) tab.frameRefs=frameResult.refs;
       published=true;
-      tab.observedNodes = nodes;
-      nodes = undefined;
-      handles = undefined;
-      void previousNodes?.dispose().catch(() => {});
+      if (!reused) {
+        tab.observedNodes = nodes;
+        nodes = undefined;
+        handles = undefined;
+        void previousNodes?.dispose().catch(() => {});
+      }
       tab.lastObservation={observationId: randomUUID(), documentId,controlGeneration,text:observationText(ws,text,textWindowInfo),elements};
-      const result = {workspaceId:ws.id,pageId:tab.id,...tab.lastObservation,
+      return {workspaceId:ws.id,pageId:tab.id,...tab.lastObservation,
         ...(foreground && {foreground:{...foreground,name:redact(ws,foreground.name)}}), ...observationMatch(ws,match), ...this.continuation(tab,ws,false,request,next,frameResult?.next),
         ...(frames && { frames }), blockedRequests: blockedRequests(tab.page) };
-      if (cacheable && revision !== null)
-        tab.observationCache = { documentId, controlGeneration, revision, payload: result };
-      return result;
     } finally {
       if(!published && frameResult) for(const {handle} of frameResult.refs.values()) void handle.dispose().catch(()=>{});
       const release = [snapshot, nodes, freshNodes, ...(handles?.values() ?? [])].filter(Boolean);
@@ -1062,7 +1033,7 @@ export class BrowserService {
       { kind: 'observe', pageId: tab.id });
     const receipt = this.act(ws, { workspaceId: ws.id, pageId: tab.id, operationId,
       documentId: observation.documentId, controlGeneration: observation.controlGeneration,
-      actions, timeoutMs, observeAfter, observationOptions: observationScope(observeParams) });
+      actions, timeoutMs, observeAfter, observationOptions: observationScope(observeParams) }, observation);
     const op = ws.operations.get(operationId);
     return { observation, receipt:waitMs && op ? await this.waitReceipt(ws, op, waitMs) : receipt };
   }
@@ -1076,7 +1047,7 @@ export class BrowserService {
     return createHash('sha256').update(JSON.stringify(digest)).digest('hex');
   }
 
-  act(ws, params) {
+  act(ws, params, beforeObservation) {
     const { operationId, pageId, documentId, controlGeneration, actions, timeoutMs } = params;
     stringParam(operationId, 160);
     if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > limits.runTimeoutMs)) fail('invalid_params');
@@ -1147,7 +1118,7 @@ export class BrowserService {
     const op = { digest, receipt, cancel: false, controller: new AbortController(), kind: 'act', pageId, totalSteps: actions.length,
       deadline: Date.now() + budgetMs, budgetMs };
     const run = this.enqueue(ws, () => params[workflowOrigin] ? performWorkflow(this,ws,tab,params,op,fail) :
-      perform(this,ws,tab,params,op), op);
+      perform(this,ws,tab,params,op,{before:beforeObservation}), op);
     ws.operations.set(operationId, op);
     op.settled = run.catch(error => {
       if (['queued','running'].includes(receipt.state)) {

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import { once } from 'node:events';
-import { mkdtemp, rm, readFile } from 'node:fs/promises';
+import { EventEmitter, once } from 'node:events';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm, readFile, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -9,6 +10,52 @@ import test from 'node:test';
 import { launchBrowser } from './control.mjs';
 import { BrowserService } from './engine-service.mjs';
 import { ReceiptStore } from './receipt-store.mjs';
+import { OutputStore } from './output-store.mjs';
+
+test('archived outputs remain accessible after a full page of recovery records', async t => {
+  const service = new BrowserService({}, {sharedContext:{}});
+  t.after(() => service.shutdown());
+  const root = await mkdtemp(path.join(tmpdir(),'ob-archived-outputs-'));
+  t.after(() => rm(root,{recursive:true, force:true}));
+  const workspaceId = randomUUID();
+  service.outputs = new OutputStore(root);
+  const source = path.join(root,'result');
+  await writeFile(source,'delivered result');
+  const registered = await service.outputs.publishFile(workspaceId,source,'registered.txt');
+  const unregistered = await service.outputs.publishFile(workspaceId,source,'unregistered.txt');
+  const outputId = registered.id;
+  for (let page = 0; page < 100; page++)
+    service.store.remember('owner',workspaceId,'page',String(page));
+  service.store.remember('owner',workspaceId,'output',outputId);
+  assert.deepEqual(await service.call('listOutputs',{workspaceId},'owner'), [registered]);
+  const read = await service.call('readOutput',{workspaceId,outputId},'owner');
+  assert.equal(Buffer.from(read.data,'base64').toString(),'delivered result');
+  await assert.rejects(service.call('readOutput',{workspaceId,outputId:unregistered.id},'owner'), {code:'workspace_not_found'});
+  await assert.rejects(service.call('listOutputs',{workspaceId},'other'), {code:'workspace_not_found'});
+});
+
+test('site verification records the affected page and ignores late responses after release', async t => {
+  const service = new BrowserService({newBrowserCDPSession:async()=>({detach:async()=>{}})}, {sharedContext:{}});
+  t.after(() => service.shutdown());
+  const {workspaceId} = await service.call('createWorkspace',{name:'Notification'},'owner');
+  const ws = service.workspaces.get(workspaceId);
+  const page = Object.assign(new EventEmitter(), {
+    isClosed:()=>false, url:()=>'https://example.test/', close:async()=>{},
+  });
+  const tab = service.register(ws,page);
+  const headers = {'cf-mitigated':'challenge'};
+  const response = {request:()=>({resourceType:()=>'document'}), allHeaders:async()=>headers, url:page.url, status:()=>403};
+  page.emit('response',response);
+  await tick();
+  const events = () => service.store.events('owner',workspaceId).events.filter(e=>e.kind==='security');
+  assert.deepEqual(events().map(e=>[e.pageId,e.state]), [[tab.id,'human_verification_required']]);
+  const pending = Promise.withResolvers();
+  page.emit('response',{...response, allHeaders:()=>pending.promise});
+  tab.unregister();
+  pending.resolve(headers);
+  await tick();
+  assert.equal(events().length,1);
+});
 
 test('persisted receipts recover dispatched and undispatched states, with bounded cursor queries', async t => {
   const directory = await mkdtemp(path.join(tmpdir(), 'open-browser-receipts-'));
@@ -211,10 +258,26 @@ test('action run budgets cover queue wait and execution without changing idempot
     actions:[{kind:'wait', text:'never', timeoutMs:1000}]}, 'owner'), receipt);
   await assert.rejects(service.call('act', {...handle, operationId, timeoutMs:26,
     actions:[{kind:'wait', text:'never', timeoutMs:1000}]}, 'owner'), {code:'operation_id_conflict'});
+
+  const barrier = Promise.withResolvers();
+  const blocking = service.enqueue(ws,() => barrier.promise,{kind:'observe',pageId:tab.id});
+  try {
+    const params = {...handle,operationId:'cancel-queued',actions:[{kind:'wait',text:'ready'}]};
+    assert.equal((await service.call('act',params,'owner')).state,'queued');
+    const receipt = await service.call('cancelOperation',params,'owner');
+    assert.equal(receipt.state,'cancelled');
+    assert.equal(receipt.phase,'cancelled');
+    const saved = service.store.get('owner',ws.id,params.operationId).receipt;
+    assert.equal(saved.state,receipt.state);
+    assert.equal(saved.phase,receipt.phase);
+  } finally {
+    barrier.resolve();
+    await blocking;
+    await ws.tail;
+  }
 });
 
 test('idle expiry preserves credential requests and unresolved submissions until the affected page is released', async t => {
-  const { EventEmitter } = await import('node:events');
   t.mock.timers.enable({ apis:['setInterval'] });
   const service = new BrowserService({newBrowserCDPSession:async()=>({detach:async()=>{}})},
     {sharedContext:{},idleTimeoutMs:1000});

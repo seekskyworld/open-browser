@@ -33,6 +33,9 @@ test('observation cursors bind identity, role, page document and control while r
   const origin=await site(t,()=>'<p>'+'a'.repeat(7992)+secret+'z'.repeat(20)+'</p><button style="position:fixed;top:2px;left:2px">Inside</button><button style="position:fixed;top:500px">Outside</button>');
   const {workspaceId,call,handle,page,observe}=await setup(t,origin);
   await call('setCredential',{workspaceId,origin,credentialRef:'bound',value:secret});
+  const preview = await call('previewPage', handle);
+  assert.doesNotMatch(preview.text, /MASK/);
+  assert.match(preview.text, /\[redacted\]$/);
   for(const ro of [false,true]) {
     const actor=ro?'reader':'owner',first=await observe({limit:1},actor,ro);
     assert.ok(first.truncated && first.nextCursor);
@@ -48,6 +51,11 @@ test('observation cursors bind identity, role, page document and control while r
   }
   assert.deepEqual((await observe({region:{x:1,y:1,width:30,height:15}})).elements.map(e=>e.name),['Inside']);
   assert.deepEqual((await observe({name:'OUTSIDE'})).elements.map(e=>e.name),['Outside']);
+  await page.locator('p').evaluate(el => el.textContent = 'password=synthetic-secret');
+  for (const result of [await observe(), await observe({},'reader',true), await call('previewPage',handle)]) {
+    assert.doesNotMatch(result.text, /synthetic-secret/);
+    assert.match(result.text, /password=\[redacted\]/);
+  }
   let first=await observe({limit:1});
   const freshObservation = await observe();
   assert.match(freshObservation.observationId,/^[0-9a-f-]{36}$/);
@@ -99,4 +107,64 @@ test('authorized cross-origin references respect private, sandbox, read-only, cr
   await assert.rejects(call('captureVisual',{...handle,ref:field}),{code:'stale_ref'});
   await call('takeControl',handle);await call('returnToAgent',{workspaceId});
   await assert.rejects(act(view,{kind:'click',ref:field}),{code:'stale_control'});
+});
+
+test('fresh observations retain live references across pagination, filtering and DOM property changes', async t => {
+  const buttons = Array.from({length:180}, (_, i) => '<button>Choice ' + i + '</button>').join('');
+  const origin = await site(t, () => '<input type="checkbox" aria-label="Toggle"><x-panel></x-panel>' +
+    buttons + '<script>document.querySelector("x-panel").attachShadow({mode:"open"}).innerHTML="<span>Initial</span>"</script>');
+  const {page, observe, act} = await setup(t, origin);
+  const before = await observe();
+  assert.equal(before.elements.length, 180);
+  const tail = await observe({cursor:before.nextCursor});
+  assert.deepEqual(tail.elements.map(item => item.name), ['Choice 179']);
+  const first = await observe();
+  const toggle = first.elements.find(item => item.name === 'Toggle');
+  assert.ok(toggle);
+  await observe({name:'Choice 179'});
+  const full = await observe();
+  const liveToggle = full.elements.find(item => item.name === 'Toggle');
+  assert.equal((await act(full, {kind:'setChecked', ref:liveToggle.ref, checked:true})).state, 'completed');
+  const checked = await observe();
+  assert.equal(checked.elements[0].checked, true);
+  await page.evaluate(() => {
+    document.querySelector('input').checked = false;
+    document.querySelector('x-panel').shadowRoot.firstChild.textContent = 'Updated';
+  });
+  const updated = await observe();
+  assert.equal(updated.elements[0].checked, false);
+  assert.equal(updated.elements[0].ref, checked.elements[0].ref);
+  assert.match(updated.text, /Updated/);
+  assert.doesNotMatch(updated.text, /Initial/);
+  await page.evaluate(() => {
+    const stylesheet = new CSSStyleSheet();
+    stylesheet.replaceSync('input { display: none }');
+    document.adoptedStyleSheets = [stylesheet];
+  });
+  assert.ok(!(await observe()).elements.some(item => item.name === 'Toggle'));
+});
+
+test('combobox choices honor private option and group markers even on large lists', async t => {
+  const options = Array.from({length:80}, (_, i) => '<option value="' + i + '">Public ' + i + '</option>').join('');
+  const origin = await site(t, () => '<select aria-label="Choose">' +
+    '<option data-open-browser-private value="internal">Internal</option>' +
+    '<optgroup aria-hidden="true"><option>Hidden</option></optgroup>' + options + '</select>');
+  const {observe} = await setup(t, origin);
+  const result = await observe();
+  assert.deepEqual(result.elements[0].options, Array.from({length:64}, (_, i) => ({label:'Public ' + i, value:String(i)})));
+  assert.doesNotMatch(JSON.stringify(result), /Hidden|Internal|internal/);
+});
+
+test('observeAndAct compares the requested cursor page even when a second observation is queued', async t => {
+  const origin = await site(t, () => '<button>Alpha</button><button>Beta</button>');
+  const {handle, call, observe} = await setup(t, origin);
+  const first = await observe({limit:1});
+  const [result] = await Promise.all([
+    call('observeAndAct', {...handle, cursor:first.nextCursor, operationId:randomUUID(), waitMs:3000,
+      actions:[{kind:'wait', element:{role:'button', name:'Beta'}}], observeAfter:'delta'}),
+    observe({name:'Alpha'}),
+  ]);
+  assert.deepEqual(result.observation.elements.map(item => item.name), ['Beta']);
+  assert.equal(result.receipt.state, 'completed');
+  assert.deepEqual(result.receipt.delta, {textChanged:false, added:[], removed:[]});
 });
