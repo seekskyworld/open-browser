@@ -56,6 +56,8 @@
     "check:i18n": "node .github/scripts/check-i18n.mjs",
     "test": "npm run test:unit",
     "test:unit": "node --test --test-concurrency=1 *.test.mjs studio/*.test.mjs",
+    "test:properties": "node --test invariant-properties.test.mjs",
+    "test:native-cdp": "node --test native-production-path.test.mjs native-cdp-adapter.test.mjs native-cdp-driver.test.mjs direct-cdp.test.mjs native-browser-features.test.mjs native-browser-host.test.mjs native-page-facade.test.mjs",
     "test:contract": "node --test --test-concurrency=1 experiments/observe-contract.test.mjs hosted/hosted.test.mjs",
     "test:all": "npm run test:unit && npm run test:contract",
     "test:headed": "OPEN_BROWSER_QA_HEADED=1 node desktop/verify-upgrade.mjs",
@@ -72,7 +74,6 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",
-    "playwright-core": "1.65.1",
     "pngjs": "7.0.0"
   },
   "devDependencies": {

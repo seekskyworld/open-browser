@@ -66,7 +66,7 @@ test('native host shares Skill workspaces, owns address navigation and cleans up
     res.end('<!doctype html><title>第二站点</title><main>第二站点已打开</main>');
   });
   const child = spawn(process.execPath, ['service.mjs', '--native-host', '--headless'], {
-    cwd: root, env: { ...env, DEBUG: 'pw:protocol' },
+    cwd: root, env: { ...env, DEBUG: 'ob:protocol' },
   });
   const exit = once(child, 'close');
   const stdout = createInterface({ input: child.stdout });
