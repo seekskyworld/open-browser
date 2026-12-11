@@ -15,8 +15,8 @@ description: 用户要求用 open-browser 浏览、观察页面、操作工作�
 
 macOS 和 Linux 使用本 Skill 的 `scripts/open-browser`，Windows 使用 `scripts/open-browser.cmd`。首次调用会探测本机服务并按需启动应用。连续任务优先复用 SDK 客户端或运行启动器的 `session` 命令，每行发送 `{"id":1,"method":"…","params":{…}}`。
 
-用最新观察的控件 ref 调用 `observeAndAct`，传唯一 `operationId`、`actions`、`observeAfter:"delta"` 和 `waitMs:3000`。完成时直接读取回执的变化。回执仍为 queued 或 running 时，用同一个操作号调用 `getOperation` 并传 `waitMs`（最多 10000 毫秒）。`outcome_unknown` 先核对站点结果。密码使用工作区绑定的 `credentialRef`。任务完成前调用 `finishWorkspace`，通过 `keepPageIds` 指定交付页面。
+用最新观察的控件 ref 调用 `observeAndAct`，传唯一 `operationId`、`actions`、`observeAfter:"delta"` 和 `waitMs:3000`。完成时先读取回执的 `outcome.after`，它是稳定的操作后结果。旧版 `delta` 仅用于兼容。回执仍为 queued 或 running 时，用同一个操作号调用 `getOperation` 并传 `waitMs`（最多 10000 毫秒）。`outcome_unknown` 先核对站点结果。密码使用工作区绑定的 `credentialRef`。任务完成前调用 `finishWorkspace`，通过 `keepPageIds` 指定交付页面。
 
 找不到工作区、授权失效或需要封装 CLI 时，参阅[页面恢复与错误处理](references/recovery.md)。画布、跨框架、上传下载及多账号操作见[操作与授权](references/operations.md)。用 `--schema` 查看本机版本支持的参数。
 
-<!-- source-sha256: e145ff28b3dd87c5cba7e6c13692f494886834d3b255785851ff3308267d9254 -->
+<!-- source-sha256: ef825c4d737656e2f551e6790f8087536802a5d3c2642f0a4d9d2a99e609fd4e -->

@@ -46,8 +46,11 @@ test('CLI and stdio MCP expose both languages with identical tool schemas and er
     const schema = JSON.parse(stdout);
     assert.equal(schema.find(tool => tool.name === 'listWorkspaces').description, description);
     assert.ok((await cli('skill')).stdout.includes(skillHeading));
-    await assert.rejects(cli('--json', 'notAMethod'), error =>
-      error.code === 1 && JSON.parse(error.stdout).error.code === 'UNKNOWN_METHOD');
+    await assert.rejects(cli('--json', 'notAMethod'), error => {
+      const detail = JSON.parse(error.stdout).error;
+      return error.code === 1 && detail.code === 'UNKNOWN_METHOD' && detail.details.path === '$.method' &&
+        detail.details.reason.includes('supported API method');
+    });
     const client = new Client({ name: 'locale-test', version: '1' });
     try {
       await client.connect(new StdioClientTransport({ command: process.execPath,

@@ -6,6 +6,7 @@ import { readFile } from 'node:fs/promises';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
 import { createMcpServer } from './mcp-server.mjs';
+import { readBodyText } from './request-body.mjs';
 import { tokenPath } from './paths.mjs';
 
 const host = process.env.OPEN_BROWSER_MCP_HTTP_HOST || '127.0.0.1';
@@ -19,18 +20,6 @@ async function readToken() {
   try { return (await readFile(tokenPath, 'utf8')).trim(); } catch { return ''; }
 }
 
-async function readBody(req) {
-  const chunks = [];
-  let bytes = 0;
-  for await (const chunk of req) {
-    bytes += chunk.length;
-    if (bytes > 1024 * 1024) throw new Error('request_too_large');
-    chunks.push(chunk);
-  }
-  if (!bytes) return undefined;
-  return JSON.parse(Buffer.concat(chunks, bytes).toString('utf8'));
-}
-
 const sessions = new Map();
 const server = createServer(async (req, res) => {
   if (req.url !== '/mcp') { res.writeHead(404).end(); return; }
@@ -41,9 +30,12 @@ const server = createServer(async (req, res) => {
     return;
   }
   const sessionId = req.headers['mcp-session-id'];
+  let session = sessions.get(sessionId);
+  if ((sessionId !== undefined || req.method === 'DELETE') && !session) {
+    res.writeHead(404).end();
+    return;
+  }
   if (req.method === 'DELETE') {
-    const session = sessions.get(sessionId);
-    if (!session) { res.writeHead(404).end(); return; }
     sessions.delete(sessionId);
     await session.mcp.close().catch(() => {});
     res.writeHead(204).end();
@@ -51,11 +43,15 @@ const server = createServer(async (req, res) => {
   }
   if (!['POST', 'GET'].includes(req.method)) { res.writeHead(405, { allow: 'GET, POST, DELETE' }).end(); return; }
   let body;
-  try { body = req.method === 'POST' ? await readBody(req) : undefined; } catch {
+  try {
+    if (req.method === 'POST') {
+      const text = await readBodyText(req, 1024 * 1024);
+      if (text) body = JSON.parse(text);
+    }
+  } catch {
     res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'invalid_json' }));
     return;
   }
-  let session = sessionId ? sessions.get(sessionId) : undefined;
   if (!session) {
     if (req.method !== 'POST' || !isInitializeRequest(body)) {
       res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'initialize_required' }));

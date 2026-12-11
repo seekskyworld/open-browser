@@ -6,6 +6,7 @@ import { CallToolRequestSchema, ErrorCode, ListToolsRequestSchema, McpError } fr
 import { checkAgentRequest } from './contract-validation.mjs';
 import { OpenBrowserClient, OpenBrowserError } from './sdk.mjs';
 import { tools } from './api-contract.mjs';
+import { errorEnvelope, parameterDetails } from './error-envelope.mjs';
 
 const {version} = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
 
@@ -23,11 +24,19 @@ export function createMcpServer() {
       const arguments_ = params.arguments ?? {};
       if (['createWorkspace', 'open'].includes(params.name) &&
           (typeof arguments_.name !== 'string' || !arguments_.name.trim()))
-        throw new McpError(ErrorCode.InvalidParams, t("Supply a non-empty task name when creating an agent workspace."));
+        throw new McpError(ErrorCode.InvalidParams, t("Supply a non-empty task name when creating an agent workspace."), {
+          code: 'TASK_NAME_REQUIRED',
+          details: parameterDetails('$.name', 'must be a non-empty string', {
+            type: 'object', required: ['name'], properties: { name: { type: 'string' } },
+          }),
+        });
       args = checkAgentRequest(params.name, arguments_);
     } catch (error) {
       if (error instanceof McpError) throw error;
-      throw new McpError(ErrorCode.InvalidParams, t("Invalid open-browser tool name or arguments."));
+      const detail = errorEnvelope(error, 'invalid_params');
+      throw new McpError(ErrorCode.InvalidParams, detail.message, {
+        code: detail.code, ...(detail.details && { details: detail.details }),
+      });
     }
     try {
       if (!api) {
@@ -49,7 +58,7 @@ export function createMcpServer() {
       return { content: [{ type: 'text', text: JSON.stringify(result) }] };
     } catch (error) {
       const detail = error instanceof OpenBrowserError
-        ? { code: error.code, message: error.message, ...(error.nextAction ? { nextAction: error.nextAction } : {}) }
+        ? errorEnvelope(error)
         : { code: 'CLIENT_ERROR', message: t("The local service call failed.") };
       return { isError: true, content: [{ type: 'text', text: JSON.stringify(detail) }] };
     }

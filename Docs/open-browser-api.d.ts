@@ -102,6 +102,9 @@ export interface ObservedElement {
 export interface WorkspaceDownload extends PageHandle {
   downloadId: string;
   filename: string;
+  mimeType: string;
+  bytes?: number;
+  error?: 'download_failed';
   state: 'receiving'|'ready'|'cancelled'|'failed'|'kept';
 }
 export interface OutputManifest {
@@ -128,6 +131,8 @@ export interface PageObservation extends PageHandle {
   /** Read-only delegates receive role/name without actionable refs. */
   elements: ReadonlyArray<ObservedElement>;
   foreground?: {role:string;name:string;bounds:VisualRect};
+  /** Browser PDF viewer status when the page does not expose PDF semantics. */
+  document?: {kind:'pdf';status:'loading'|'unsupported'|'parse_failed'|'need_download'|'need_ocr';contentType?:string;origin?:string;nextAction:'wait'|'download';reason:'browser_pdf_viewer'};
   match?: {status:'unique'|'ambiguous'|'missing';count:number;candidates:Array<{role:string;name:string;within?:{role:string;name:string}}>};
   truncated?: boolean;
   nextCursor?: string;
@@ -138,10 +143,20 @@ export interface PageObservation extends PageHandle {
 export interface VisualRect {x:number; y:number; width:number; height:number}
 export type SpatialAction = {x:number;y:number} & (
   {type:'click'|'hover'|'tap'} | {type:'drag';toX:number;toY:number} |
-  {type:'scroll';deltaX:number;deltaY:number} | {type:'key';keys:string[]} | {type:'text';text:string});
+  {type:'scroll';deltaX:number;deltaY:number} | {type:'key';keys:string[];holdMs?:number} | {type:'text';text:string});
 export interface VisualFrame extends PageHandle {
   frameId:string;documentId:string;controlGeneration:string;origin:string;mimeType:'image/png';data:string;
   clip:VisualRect;viewport:{width:number;height:number};pixelWidth:number;pixelHeight:number;scale:number;zoom:number;deviceScaleFactor:number;
+}
+export interface ConsoleEntry {
+  sequence: number;
+  documentId: string;
+  /** Console method type, or `error` for an uncaught JavaScript exception. */
+  type: string;
+  text: string;
+  args: readonly string[];
+  location: {url:string; lineNumber:number; columnNumber:number};
+  timestamp: number;
 }
 export type PageAction =
   | {kind:'upload';ref:string;fileId:string}
@@ -182,10 +197,18 @@ export interface OperationReceipt {
   totalSteps?: number;
   stepKind?: PageAction['kind'];
   completedSteps: number;
+  fillOutcome?: 'exact'|'equivalent'|'transformed'|'appended'|'unchanged';
+  navigation?: 'not_committed'|'document_committed'|'same_document';
   error?: string;
-  obstruction?:{targetBounds:{x:number;y:number;width:number;height:number};element:string;inDialog:boolean;inputGuard:string;cause:'foreground_dialog'|'element_intercepts_pointer'|'unknown';nextAction:'inspect_dialog'|'observe_target';dialogBounds?:{x:number;y:number;width:number;height:number}};
+  obstruction?:{targetBounds:{x:number;y:number;width:number;height:number};element:string;inDialog:boolean;inputGuard:string;cause:'foreground_dialog'|'element_intercepts_pointer'|'unknown';nextAction:'inspect_dialog'|'observe_target';obstructionBounds?:{x:number;y:number;width:number;height:number};dialogBounds?:{x:number;y:number;width:number;height:number}};
   observation?: PageObservation;
   delta?: {changed?: ObservedElement[]; textChanged:boolean; text?:string; added:Array<{role:string;name:string}>; removed:Array<{role:string;name:string}>};
+  /** Set when observeAfter could not reuse the pre-action document or cursor scope. */
+  scopeStatus?: 'scope_changed';
+  scopeChanged?: boolean;
+  /** Bounded, redacted post-action result retained for recovery and history. */
+  outcome?: {after: {documentId:string;verifiedAt:string;textChanged?:boolean;text?:string;
+    changed?:ObservedElement[];added:Array<{role:string;name:string}>;removed:Array<{role:string;name:string}>}};
   dialogIds?: string[];
   openedPageIds?: string[];
   keptPageIds?: string[];
@@ -196,7 +219,7 @@ export interface OperationReceipt {
 
 /** CLI and MCP call this surface through the same SDK. */
 export interface OpenBrowserV1 {
-  capabilities(options?:{signal?:AbortSignal}): Promise<{version:number;contractVersion?:number;methods?:readonly string[];limits?:Readonly<Record<string,number>>;privacy?:{
+  capabilities(options?:{signal?:AbortSignal}): Promise<{version:number;contractVersion?:number;packageVersion?:string;runtime?:'native-cdp'|string;packaged?:boolean;buildProfile?:'stable'|'dev'|string;methods?:readonly string[];limits?:Readonly<Record<string,number>>;privacy?:{
     profile:'strict'|'compatibility'|string;
     telemetry:'disabled';
     chromiumServices:'reduced'|'compatibility';
@@ -243,6 +266,7 @@ export interface OpenBrowserV1 {
   respondDialog(page:PageHandle, response:{controlGeneration:string;dialogId:string;accept:boolean;text?:string}):Promise<{dialogId:string;accepted:boolean}>;
   listUploads(workspaceId:string):Promise<Array<{fileId:string;pageId:string;documentId:string;controlGeneration:string;origin:string;name:string;size:number;expiresAt:number}>>;
   listDownloads(workspaceId:string): Promise<WorkspaceDownload[]>;
+  listConsole(page:PageHandle, options?:{after?:number;limit?:number}): Promise<{workspaceId:string;pageId:string;documentId:string;entries:readonly ConsoleEntry[];nextCursor:number|null}>;
   listOutputs(workspaceId:string): Promise<OutputManifest[]>;
   readOutput(workspaceId:string, outputId:string, options?:{partName?:string;offset?:number;limit?:number}): Promise<OutputChunk>;
   cancelDownload(workspaceId:string,downloadId:string): Promise<WorkspaceDownload>;
@@ -252,6 +276,13 @@ export interface OpenBrowserV1 {
     nextCursor:number|null; nextObjectCursor:number|null;
   }>;
   listOperations(workspaceId:string, options?:{after?:number;limit?:number}): Promise<{operations:OperationReceipt[];nextCursor:number|null}>;
+  exportWorkspaceHistory(workspaceId:string, options?:{operationsAfter?:number;eventsAfter?:number;limit?:number;maxItems?:number}): Promise<{
+    schemaVersion:1; workspaceId:string; exportedAt:string; retention:{retentionDays:number};
+    range:{operationsAfter:number;eventsAfter:number;limit:number;maxItems:number};
+    operations:Array<Pick<OperationReceipt,'operationId'|'pageId'|'state'|'phase'|'totalSteps'|'stepKind'|'completedSteps'|'error'|'fillOutcome'|'navigation'|'keptPageIds'|'closedPageIds'> & {outcome?: {after: Pick<NonNullable<OperationReceipt['outcome']>['after'],'documentId'|'verifiedAt'|'textChanged'|'changed'|'added'|'removed'>}}>;
+    events:Array<{sequence:number;kind:string;state:string;actorId?:string;operationId?:string;completedSteps?:number;pixelWidth?:number;pixelHeight?:number;pageId?:string;resourceId?:string}>;
+    nextOperationsCursor:number|null; nextEventsCursor:number|null; truncated:boolean;
+  }>;
   eventCursor(workspaceId:string):Promise<{nextCursor:number}>;
   waitForEvent(page:{workspaceId:string}, options:{after:number;kind:'page_bound';timeoutMs?:number}):
     Promise<{event:null|{sequence:number;kind:string;state:string;pageId:string;resourceId:string};nextCursor:number}>;

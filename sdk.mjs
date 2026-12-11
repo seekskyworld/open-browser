@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { Agent, request } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { pathsForProfile, profileId } from './paths.mjs';
+import { parameterDetails } from './error-envelope.mjs';
 
 import { agentMethods, limits } from './api-contract.mjs';
 export { agentMethods };
@@ -46,11 +47,12 @@ export const recoveryHints = Object.freeze({
 });
 
 export class OpenBrowserError extends Error {
-  constructor(code, message) {
+  constructor(code, message, details, nextAction) {
     super(message);
     this.name = 'OpenBrowserError';
     this.code = code;
-    this.nextAction = recoveryHints[code];
+    this.details = details;
+    this.nextAction = nextAction || recoveryHints[code];
   }
 }
 
@@ -58,11 +60,15 @@ const unavailable = () => new OpenBrowserError('SERVICE_UNAVAILABLE', t("Start t
 const responseLost = () => new OpenBrowserError('RESPONSE_LOST', t("The connection closed before a response arrived. Check the request outcome."));
 
 export class OpenBrowserClient {
+  #waitAgent;
+  #lifetime = new AbortController();
+
   constructor(options = {}) {
     const selected = pathsForProfile(options.profileId ?? profileId);
     this.socketPath = options.socketPath ?? selected.socketPath;
     this.tokenPath = options.tokenPath ?? process.env.OPEN_BROWSER_CLIENT_TOKEN_FILE ?? selected.tokenPath;
     this.agent = options.agent ?? new Agent({ keepAlive: true, maxSockets: 4 });
+    this.#waitAgent = options.agent ?? new Agent({ keepAlive: true, maxSockets: 4 });
     const codex = process.env.CODEX_THREAD_ID || process.env.CODEX_SESSION_ID;
     this.agentName = options.agentName ?? (process.env.OPEN_BROWSER_AGENT_NAME?.trim() ||
       (codex ? 'Codex' : options.fallbackName ?? 'SDK'));
@@ -72,13 +78,21 @@ export class OpenBrowserClient {
     if (!agentMethods.includes(method))
       throw new OpenBrowserError('UNKNOWN_METHOD', t("Unknown agent API method."));
     if (!params || typeof params !== 'object' || Array.isArray(params))
-      throw new OpenBrowserError('INVALID_PARAMS', t("Parameters must be a JSON object."));
+      throw new OpenBrowserError('INVALID_PARAMS', t("Parameters must be a JSON object."),
+        parameterDetails('$', 'must be a JSON object'));
     if (['createWorkspace', 'open'].includes(method) &&
         (typeof params.name !== 'string' || !params.name.trim()))
-      throw new OpenBrowserError('TASK_NAME_REQUIRED', t("Supply a non-empty task name when creating an agent workspace."));
+      throw new OpenBrowserError('TASK_NAME_REQUIRED', t("Supply a non-empty task name when creating an agent workspace."),
+        parameterDetails('$.name', 'must be a non-empty string', {
+          type: 'object', required: ['name'], properties: { name: { type: 'string' } },
+        }));
     if (['createWorkspace','open'].includes(method) && params.agentName === undefined)
       params = { ...params, agentName: this.agentName };
-    return localRequest(this.socketPath,this.tokenPath,'/v1/call',method,params,this.agent,signal);
+    // A pending receipt, event or handoff can require another client call to finish.
+    const pool = method === 'waitForEvent' || params.waitMs > 0 ? this.#waitAgent : this.agent;
+    const lifetime = this.#lifetime.signal;
+    return localRequest(this.socketPath, this.tokenPath, '/v1/call', method, params, pool,
+      signal ? AbortSignal.any([signal, lifetime]) : lifetime);
   }
   async capabilities(options) {
     try { return await this.call('capabilities', {}, options); }
@@ -91,6 +105,7 @@ export class OpenBrowserClient {
   respondDialog(page, response) { return this.call('respondDialog',{...response,...page}); }
   listUploads(workspaceId) { return this.call('listUploads',{workspaceId}); }
   listDownloads(workspaceId) { return this.call('listDownloads', {workspaceId}); }
+  listConsole(page, options = {}) { return this.call('listConsole', { ...options, ...page }); }
   listOutputs(workspaceId) { return this.call('listOutputs', {workspaceId}); }
   readOutput(workspaceId, outputId, options = {}) { return this.call('readOutput', { ...options, workspaceId, outputId }); }
   cancelDownload(workspaceId, downloadId) { return this.call('cancelDownload', {workspaceId, downloadId}); }
@@ -99,6 +114,9 @@ export class OpenBrowserClient {
   listEvents(workspaceId, options = {}) { return this.call('listEvents', { ...options, workspaceId }); }
   getRecoverySummary(workspaceId, options = {}) { return this.call('getRecoverySummary', { ...options, workspaceId }); }
   listOperations(workspaceId, options = {}) { return this.call('listOperations', { ...options, workspaceId }); }
+  exportWorkspaceHistory(workspaceId, options = {}) {
+    return this.call('exportWorkspaceHistory', { ...options, workspaceId });
+  }
   finishWorkspace(workspaceId, keepPageIds, operationId, previewId) {
     return this.call('finishWorkspace', {workspaceId, keepPageIds, operationId, previewId});
   }
@@ -122,7 +140,12 @@ export class OpenBrowserClient {
   observeAndAct(page, request = {}) {
     const { actions, observeAfter, timeoutMs, operationId = randomUUID(), ...observeOptions } = request;
     if (!Array.isArray(actions) || actions.length === 0)
-      return Promise.reject(new OpenBrowserError('INVALID_PARAMS', t("observeAndAct requires at least one action.")));
+      return Promise.reject(new OpenBrowserError('INVALID_PARAMS', t("observeAndAct requires at least one action."),
+        parameterDetails('$.actions', 'must contain at least one action', {
+          type: 'object', required: ['actions'], properties: {
+            actions: { type: 'array', minItems: 1, items: { type: 'object', required: ['kind'] } },
+          },
+        })));
     return this.call('observeAndAct', {
       ...page, ...observeOptions, actions, observeAfter, timeoutMs, operationId,
     });
@@ -148,7 +171,13 @@ export class OpenBrowserClient {
   }
   handOff(workspaceId) { return this.call('handOff', { workspaceId }); }
   closeWorkspace(workspaceId) { return this.call('closeWorkspace', { workspaceId }); }
-  close() { this.agent.destroy(); }
+  close() {
+    // Agent.destroy() closes sockets, but can assign a new one to a queued request.
+    this.#lifetime.abort(responseLost());
+    this.#lifetime = new AbortController();
+    this.agent.destroy();
+    if (this.#waitAgent !== this.agent) this.#waitAgent.destroy();
+  }
 }
 
 export async function localRequest(socket, credentials, endpoint, method, params, agent, signal) {
@@ -181,7 +210,8 @@ export async function localRequest(socket, credentials, endpoint, method, params
           let reply;
           try { reply = JSON.parse(data); } catch {}
           if (typeof reply?.error?.code === 'string') {
-            reject(new OpenBrowserError(reply.error.code, reply.error.message || reply.error.code));
+            reject(new OpenBrowserError(reply.error.code, reply.error.message || reply.error.code,
+              reply.error.details, reply.error.nextAction));
           } else if (res.statusCode === 200 && reply && Object.hasOwn(reply, 'result')) {
             resolve(reply.result);
           } else {

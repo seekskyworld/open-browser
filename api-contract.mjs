@@ -14,7 +14,7 @@ const spatialAction={oneOf:[
   object({type:{enum:['click','hover','tap']},...point}),
   object({type:{const:'drag'},...point,toX:{type:'number'},toY:{type:'number'}}),
   object({type:{const:'scroll'},...point,deltaX:{type:'number'},deltaY:{type:'number'}}),
-  object({type:{const:'key'},...point,keys:{type:'array',minItems:1,maxItems:3,items:id}}),
+  object({type:{const:'key'},...point,keys:{type:'array',minItems:1,maxItems:3,items:id},holdMs:{type:'integer',minimum:1,maximum:5000}},['type','x','y','keys']),
   object({type:{const:'text'},...point,text:{type:'string',minLength:1,maxLength:2048}}),
 ]};
 const action = {
@@ -39,7 +39,14 @@ const action = {
   ],
 };
 const history = {...workspace, after:{type:'integer',minimum:0},limit:{type:'integer',minimum:1,maximum:100}};
+const exportHistory = {...workspace,
+  operationsAfter:{type:'integer',minimum:0}, eventsAfter:{type:'integer',minimum:0},
+  limit:{type:'integer',minimum:1,maximum:100}, maxItems:{type:'integer',minimum:1,maximum:1000}};
 const semanticTarget=object({role:id,name:id,within:object({role:id,name:id})},['role','name']);
+const observationFields = {
+  ...page, includeFrames:{type:'boolean'}, frameControls:{type:'boolean'}, locator:semanticTarget,
+  cursor:id, limit:{type:'integer',minimum:1,maximum:180}, name:id, region,
+};
 const expectedState=object({checked:{enum:[true,false,'mixed']},pressed:{enum:[true,false,'mixed']},
   expanded:{type:'boolean'},selected:{type:'boolean'}},[]);
 const workflowStep={oneOf:[
@@ -78,21 +85,15 @@ const definitions = {
     ...workspace, controlGeneration: id, origin: { type:'string', format:'uri' },
     scope: { enum:['navigation','resource'], type:'string' },
   }, ['workspaceId','controlGeneration','origin','scope']],
-  canvasSnapshot: ['Read visible React Flow nodes and edges, chat turns and download labels. Compare snapshotVersion after an action. Unsupported markup is reported explicitly.',page],
+  canvasSnapshot: ['Read visible React Flow nodes and edges, chat turns and download labels. Sites may expose __openBrowserCanvasSnapshot for bounded native Canvas semantics. Compare snapshotVersion after an action. Unsupported markup is reported explicitly with a visual fallback.',page],
   adoptCurrentTab: ['Redeem the two-minute token issued by the user for this empty named workspace. The original tab stays open at finish.', {...workspace,adoptionToken:{type:'string',pattern:'^[0-9a-f]{64}$'}}],
   reattachPage: ['Refresh the exact managed page after the user returns control. Returns a fresh observation. Set waitMs to wait for human control to return.',{...page,waitMs:{type:'integer',minimum:1,maximum:30000}},Object.keys(page)],
   previewFinish: ['Preview which pages will stay open and which will close. Pass previewId to finishWorkspace to require this plan.',{...workspace,keepPageIds:{type:'array',uniqueItems:true,items:id}}],
   getWorkspace: ['Read workspace control, page availability and extension synchronization. Supply profileId to verify the expected profile.', {...workspace,profileId:id},['workspaceId']],
   openPage: ['Open a page in the workspace.', { ...workspace, url: { type: 'string', format: 'uri' } }],
-  observe: ['Read visible controls. Continue a truncated observation with nextCursor or filter by name or viewport region. After stale_ref, stale_document or user handoff, observe again before acting.', {
-    ...page, includeFrames:{type:'boolean'}, frameControls:{type:'boolean'},
-    locator:object({role:id,name:id,within:object({role:id,name:id})},['role','name']),
-    cursor:id, limit:{type:'integer',minimum:1,maximum:180}, name:id, region,
-  }, Object.keys(page)],
-  observeAndAct: ['Observe the current page and submit an ordered action batch through one service request. The service binds the actions to the returned document and control generation before queueing them.', {
-    ...page, includeFrames:{type:'boolean'}, frameControls:{type:'boolean'},
-    locator:object({role:id,name:id,within:object({role:id,name:id})},['role','name']),
-    cursor:id, limit:{type:'integer',minimum:1,maximum:180}, name:id, region,
+  observe: ['Read visible controls. Continue a truncated observation with nextCursor or filter by name or viewport region. After stale_ref, stale_document or user handoff, observe again before acting.', observationFields, Object.keys(page)],
+  observeAndAct: ['Observe the current page and submit an ordered action batch through one service request. The service binds the actions to the returned document and control generation before queueing them. Read receipt.outcome.after as the stable post-action result.', {
+    ...observationFields,
     operationId:id, waitMs:{type:'integer',minimum:1,maximum:10000}, timeoutMs:{type:'integer',minimum:1,maximum:60000},
     observeAfter:{enum:['full','delta']},
     actions:{type:'array',minItems:1,maxItems:32,items:action},
@@ -106,6 +107,7 @@ const definitions = {
   respondDialog:['Respond once to a pending JavaScript dialog in the controlled page.',{...page,dialogId:id,controlGeneration:id,accept:{type:'boolean'},text:{type:'string',maxLength:2048}},[...Object.keys(page),'dialogId','controlGeneration','accept']],
   listUploads:['List live desktop file grants for this workspace.',workspace],
   listDownloads:['List downloads for this workspace and their current state.',workspace],
+  listConsole:['Read bounded, redacted browser console entries for a managed page. Entries include type, text, source location and document identity. Uncaught JavaScript exceptions are returned as type error. Only entries whose frame origin is allowed by the workspace are retained. Use after with the returned nextCursor to poll.',{...page,after:{type:'integer',minimum:0},limit:{type:'integer',minimum:1,maximum:100}},Object.keys(page)],
   listOutputs:['List locally delivered output manifests for this workspace.',workspace],
   readOutput:['Read one locally delivered output in bounded base64 chunks. Use nextOffset to continue.',{...workspace,outputId:id,partName:{type:'string',maxLength:180},offset:{type:'integer',minimum:0},limit:{type:'integer',minimum:1,maximum:65536}},['workspaceId','outputId']],
   cancelDownload:['Cancel a download belonging to this workspace.',{...workspace,downloadId:id}],
@@ -116,6 +118,7 @@ const definitions = {
   listEvents:['Poll redacted changes since a sequence number.',history,['workspaceId']],
   getRecoverySummary:['Read task recovery steps, delivered objects and page availability. Observe or verify before resuming.',{...history,objectsAfter:{type:'integer',minimum:0}},['workspaceId']],
   listOperations:['Read redacted receipt history.',history,['workspaceId']],
+  exportWorkspaceHistory:['Export redacted operation and event history. Use the independent cursors in a subsequent call when truncated is true. The limit and maxItems bounds apply independently to operations and events. The result is limited to metadata and redacted summaries retained for seven days.',exportHistory,['workspaceId']],
   finishWorkspace:['Call when the overall task is complete, before reporting success. Keep selected result tabs as ordinary tabs and remove the task group. Use an empty list when there are no results to keep.',{...operation,keepPageIds:{type:'array',uniqueItems:true,items:id},previewId:id},['workspaceId','operationId','keepPageIds']],
   diagnoseOperation: ['Preview a redacted diagnostic with the next safe action. Use it after a timeout, disconnect or outcome_unknown.', operation],
   getOperation: ['Read an operation receipt, including its completed step count. Set waitMs to wait briefly for a pending action.', {...operation,waitMs:{type:'integer',minimum:1,maximum:10000}},Object.keys(operation)],

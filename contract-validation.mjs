@@ -1,5 +1,6 @@
 import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv';
 import { tools } from './api-contract.mjs';
+import { schemaErrorDetails } from './error-envelope.mjs';
 
 const validators = new Map();
 const validator = new AjvJsonSchemaValidator();
@@ -22,6 +23,9 @@ export function checkAgentRequest(method, params) {
     for (const key of Object.keys(args))
       if (!Object.hasOwn(schema.properties,key) && viewFields.has(key)) delete args[key];
   }
-  if (!check(args).valid) throw Object.assign(new Error('invalid_params'), {code:'invalid_params'});
+  const result = check(args);
+  if (!result.valid) throw Object.assign(new Error('invalid_params'), {
+    code: 'invalid_params', details: schemaErrorDetails(schema, result.errorMessage),
+  });
   return args;
 }

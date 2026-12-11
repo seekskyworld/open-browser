@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { stateDir } from './paths.mjs';
+import { profileStateDirectory } from './build-profile.mjs';
 
 const sourceRoot = path.dirname(fileURLToPath(import.meta.url));
 const defaultSkillSource = path.join(sourceRoot, 'skills', 'open-browser');
@@ -111,6 +111,7 @@ export async function autoInstallSkillLinks({ useCache = false } = {}) {
   if (process.env.NODE_TEST_CONTEXT || process.env.OPEN_BROWSER_AUTO_INSTALL_SKILLS === '0') return;
   const verbose = process.env.OPEN_BROWSER_SKILLS_VERBOSE === '1';
   try {
+    const stateDir = profileStateDirectory();
     const marker = path.join(stateDir, 'skill-links.json');
     const key = JSON.stringify([defaultSkillSource, ...configuredRoots().map(agent => agent.root)]);
     if (useCache) {
