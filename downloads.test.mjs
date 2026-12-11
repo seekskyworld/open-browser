@@ -80,6 +80,7 @@ test('two Chromium workspaces download distinct PDFs with the same filename, ret
   }
   const [first,second] = await Promise.all([ready(a),ready(b)]);
   assert.equal(first.filename,'report.pdf'); assert.equal(second.filename,'report.pdf');
+  assert.equal(first.mimeType,'application/pdf'); assert.equal(second.mimeType,'application/pdf');
   assert.notEqual(first.downloadId,second.downloadId);
   assert.equal(first.pageId,a.page.pageId); assert.equal(second.pageId,b.page.pageId);
   assert.equal(reports.get('alpha').subarray(0,5).toString(),'%PDF-');
@@ -98,6 +99,15 @@ test('two Chromium workspaces download distinct PDFs with the same filename, ret
   await assert.rejects(viewer.call('cancelDownload',entry(a,first.downloadId)),{code:'forbidden'});
   await assert.rejects(localRequest(socketPath,tokenPath,'/v1/call','keepDownload',entry(a,first.downloadId)),{code:'forbidden'});
 
+  const { OutputStore } = await import('./output-store.mjs');
+  t.mock.method(OutputStore.prototype, 'publishFile', async () => {
+    throw Object.assign(new Error('Output volume unavailable'), {code:'output_unavailable'});
+  }, {times:1});
+  await assert.rejects(app.hostCall('keepDownload',entry(a,first.downloadId)), {code:'output_unavailable'});
+  assert.equal((await get(a))[0].state, 'ready');
+  await assert.rejects(stat(path.join(state,'open-browser-deliveries',a.workspaceId,first.downloadId,first.filename)),
+    {code:'ENOENT'});
+
   const ui = await app.sharedContext.newPage();
   await ui.goto('chrome-extension://'+extensionId+'/popup.html');
   await ui.locator('#workspaces').selectOption(a.workspaceId);
@@ -107,6 +117,7 @@ test('two Chromium workspaces download distinct PDFs with the same filename, ret
   const saved = await app.hostCall('keepDownload',entry(a,first.downloadId));
   assert.ok(saved.path.startsWith(path.join(state,'open-browser-deliveries',a.workspaceId,first.downloadId)+path.sep));
   assert.deepEqual(await readFile(saved.path),reports.get('alpha'));
+  assert.equal(saved.output.parts[0].mimeType,'application/pdf');
   const outputs = await sdk.call('listOutputs',{workspaceId:a.workspaceId});
   assert.deepEqual(outputs,[saved.output]);
   assert.deepEqual(await viewer.listOutputs(a.workspaceId),[saved.output]);
@@ -119,6 +130,7 @@ test('two Chromium workspaces download distinct PDFs with the same filename, ret
   await click(b,'Other origin',false);
   assert.equal(otherRequests,0);
   assert.equal((await get(b)).length,1);
+  assert.ok((await sdk.getWorkspace(b.workspaceId)).blockedOrigins.some(item => item.origin === otherOrigin && item.reason === 'origin_denied'));
   await sdk.call('cancelDownload',entry(b,second.downloadId));
   assert.equal((await get(b))[0].state,'cancelled');
   assert.equal((await sdk.finishWorkspace(a.workspaceId,[],'finish-a')).state,'completed');

@@ -122,6 +122,9 @@ test('workspace observation and scoped network permissions in Chromium', async t
     assert.equal(receipt.totalSteps, 2);
     assert.equal(receipt.delta.textChanged,true);
     assert.match(receipt.delta.text,/Ready/);
+    assert.match(receipt.outcome.after.documentId, /^[0-9a-f-]{36}$/);
+    assert.equal(receipt.outcome.after.textChanged, true);
+    assert.match(receipt.outcome.after.text, /Ready/);
   });
   await t.test('a wait timeout has a definite failure with no mutating step', async () => {
     const result = await act(await snapshot(), [{kind:'wait',text:'absent',timeoutMs:70}]);
@@ -130,6 +133,39 @@ test('workspace observation and scoped network permissions in Chromium', async t
   });
   await t.test('wait rejects an oversized timeout before submission', async () => {
     await assert.rejects(act(await snapshot(), [{kind:'wait',text:'x',timeoutMs:10001}]),{code:'invalid_actions'});
+  });
+  await t.test('native handoff reports a covered target without dispatching input', async () => {
+    const view = await snapshot();
+    const tab = service.workspaces.get(ws.workspaceId).pages.get(handle.pageId);
+    const ref = view.elements.find(el => el.name === 'Next').ref;
+    await tab.page.evaluate(() => {
+      const cover = document.createElement('aside');
+      cover.style.cssText = 'position:fixed;inset:0;z-index:9999';
+      document.body.append(cover);
+      document.querySelector('button').addEventListener('click', () => { document.title = 'unexpected click'; }, {once:true});
+    });
+    const operation = {...handle, documentId:view.documentId, controlGeneration:view.controlGeneration,
+      operationId:'covered-button', actions:[{kind:'click',ref}]};
+    await call('act', operation);
+    await service.workspaces.get(ws.workspaceId).tail;
+    const beforeTakeover = await call('getOperation', operation);
+    assert.equal(beforeTakeover.state, 'failed');
+    assert.equal(beforeTakeover.error, 'target_obscured');
+    assert.equal(beforeTakeover.obstruction?.element, 'aside');
+    assert.equal(beforeTakeover.obstruction?.inDialog, false);
+    assert.equal(beforeTakeover.obstruction?.nextAction, 'observe_target');
+    assert.equal(beforeTakeover.obstruction?.inputGuard, 'not_required');
+    assert.ok(beforeTakeover.obstruction?.obstructionBounds?.width > 0);
+    assert.equal(beforeTakeover.obstruction.nextAction, 'observe_target');
+    assert.equal(typeof beforeTakeover.obstruction.inputGuard, 'string');
+    assert.ok(beforeTakeover.obstruction.obstructionBounds.width > 0);
+    await tab.page.evaluate(() => document.querySelector('aside')?.remove());
+    await call('takeControl', handle);
+    const receipt = await call('getOperation', operation);
+    assert.equal(receipt.state, 'failed');
+    assert.equal(receipt.completedSteps, 0);
+    assert.notEqual(await tab.page.title(), 'unexpected click');
+    await call('returnToAgent', {workspaceId:ws.workspaceId});
   });
   await t.test('a past action snapshot cannot be read after human takeover', async () => {
     const view = await snapshot();
@@ -348,4 +384,41 @@ test('reobserving reordered identical buttons preserves their targets and retire
   assert.equal((await click(original.elements[0].ref)).error, 'stale_ref');
   assert.equal((await click(original.elements[1].ref)).state, 'completed');
   assert.equal(await site.locator('output').textContent(), 'second');
+});
+
+test('observeAndAct reports scope_changed when navigation invalidates the delta scope', async t => {
+  const server = createServer((req, res) => {
+    res.writeHead(200, {'content-type': 'text/html; charset=utf-8'});
+    if (req.url === '/next') return res.end('<main>Destination page</main><button>Done</button>');
+    res.end('<main>Start page</main><a href="/next">Continue</a>');
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  const browser = await launchBrowser(), service = new BrowserService(browser);
+  t.after(async () => {
+    await service.shutdown();
+    await browser.close();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  });
+  const call = (method, params) => service.call(method, params, 'owner');
+  const {workspaceId} = await call('createWorkspace', {name: 'Scope change test', allowedOrigins: [origin]});
+  const page = await call('openPage', {workspaceId, url: origin + '/'});
+  const initial = await call('observe', page);
+  const link = initial.elements.find(el => el.name === 'Continue');
+  assert.ok(link?.ref);
+  const result = await call('observeAndAct', {
+    ...page, operationId: 'navigate-scope', waitMs: 5000, observeAfter: 'delta',
+    actions: [{kind: 'click', ref: link.ref}],
+  });
+  assert.equal(result.receipt.state, 'completed');
+  assert.equal(result.receipt.scopeStatus, 'scope_changed');
+  assert.equal(result.receipt.scopeChanged, true);
+  assert.equal(result.receipt.delta, undefined);
+  assert.match(result.receipt.observation?.text || '', /Destination page/);
+  assert.notEqual(result.receipt.observation?.documentId, result.observation.documentId);
+  const stored = await call('getOperation', {workspaceId, operationId: 'navigate-scope'});
+  assert.equal(stored.scopeStatus, 'scope_changed');
+  assert.equal(stored.scopeChanged, true);
 });

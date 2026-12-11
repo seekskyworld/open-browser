@@ -45,9 +45,38 @@ test('agent activity labels remain readable and disappear with the active input'
   update('transferring', 'second', false);
   await edge.waitFor({state: 'detached'});
   update('human', 'second', false);
+  await page.waitForFunction(() => document.querySelector('[data-open-browser-activity], [data-open-browser-agent-cursor], [data-open-browser-target]') === null);
+  assert.equal(await page.evaluate(() => document.elementFromPoint(20, 20)?.closest?.('[data-open-browser-activity], [data-open-browser-agent-cursor], [data-open-browser-target]') || null), null);
+  assert.equal(await page.evaluate(() => document.elementFromPoint(20, 20)?.tagName), 'BUTTON');
   update('agent', 'third', true);
   await page.locator('[data-open-browser-activity="running"]').waitFor();
   target(70, 'drag');
   await effects.release('p');
   assert.equal(await page.locator('[data-open-browser-target], [data-open-browser-activity], [data-open-browser-agent-cursor]').count(), 0);
+});
+
+test('activity bursts deliver the last captured view even with a failing host', async () => {
+  const { ActivityNotifier } = await import('./activity-notifier.mjs');
+  const tab = {id: 'p', page: {url: () => 'https://example.org/', isClosed: () => false}};
+  const ws = {id: 'w', mode: 'agent', pages: new Map([['p', tab]]), origins: new Set(['https://example.org']),
+    jobs: new Set(), credentials: new Map(), credentialRequests: new Map()};
+  const phases = [];
+  const first = Promise.withResolvers();
+  const notifier = new ActivityNotifier(view => {
+    phases.push(view.mode);
+    if (phases.length === 1) return first.promise;
+  }, () => true);
+  for (let i = 0; i < 20; i++) notifier.notify(ws);
+  await Promise.resolve();
+  assert.deepEqual(phases, ['agent']);
+  first.reject(new Error('host disconnected'));
+  ws.mode = 'human';
+  notifier.notify(ws);
+  ws.mode = 'agent';
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(phases, ['agent', 'human']);
+  notifier.notify(ws);
+  notifier.clear(ws.id);
+  await Promise.resolve();
+  assert.deepEqual(phases, ['agent', 'human']);
 });

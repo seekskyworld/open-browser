@@ -98,11 +98,23 @@ test('only the selected ordinary tab becomes manageable and ten handoffs retain 
   assert.equal(canvas.edges[0].id, 'ab');
   assert.deepEqual(canvas.messages,[{role:'assistant',text:'Finished'}]);
   assert.deepEqual(canvas.attachments,[{label:'Report'}]);
+  const adoptedCursor = await api.eventCursor(ws.workspaceId);
+  const report = await api.observe(page);
+  const reportRef = report.elements.find(element => element.name === 'Report')?.ref;
+  assert.ok(reportRef);
+  await api.act(page, {documentId:report.documentId, controlGeneration:report.controlGeneration,
+    operationId:'adopted-download', actions:[{kind:'click', ref:reportRef}]});
+  const adoptedDownload = await api.waitForEvent(page, {after:adoptedCursor.nextCursor, kind:'download', timeoutMs:3000});
+  assert.equal(adoptedDownload.event?.state, 'receiving');
+  const adoptedDownloads = await api.listDownloads(ws.workspaceId);
+  assert.equal(adoptedDownloads.length, 1);
+  await api.cancelDownload(ws.workspaceId, adoptedDownloads[0].downloadId);
   await chosen.locator('.react-flow__node').evaluate(el=>el.classList.remove('selected'));
   assert.notEqual((await api.canvasSnapshot(page)).snapshotVersion, canvas.snapshotVersion);
   await chosen.goto(origin + '/canvas');
   const unsupported = await api.canvasSnapshot(page);
   assert.equal(unsupported.reason,'canvas_without_semantic_adapter');
+  assert.equal(unsupported.semanticStatus,'unsupported');
   assert.equal(unsupported.fallback.visualStatus,'pixel_permission_required');
   assert.equal(unsupported.fallback.grant,'extension_pixel_permission');
   await panel.reload();
@@ -135,6 +147,9 @@ test('only the selected ordinary tab becomes manageable and ten handoffs retain 
   assert.equal(blocked.obstruction.element,'aside');
   assert.equal(blocked.obstruction.inDialog,true);
   assert.equal(blocked.obstruction.cause,'foreground_dialog');
+  assert.equal(blocked.obstruction.nextAction,'inspect_dialog');
+  assert.equal(typeof blocked.obstruction.inputGuard,'string');
+  assert.ok(blocked.obstruction.obstructionBounds.width > 0);
   assert.ok(blocked.obstruction.dialogBounds.width > 0);
   await chosen.goto(origin.replace('127.0.0.1','localhost'));
   await assert.rejects(api.reattachPage(page),{code:'origin_denied'});

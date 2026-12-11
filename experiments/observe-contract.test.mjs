@@ -46,9 +46,9 @@ test('read-only observation contract across supported transports', async t => {
       '<iframe src="/frame"></iframe><iframe src="' + forbidden.origin + '/private"></iframe>');
   });
   t.after(() => allowed.close());
-  for (const mode of ['playwright', 'direct', 'rust']) {
+  for (const mode of ['direct']) {
     await t.test(mode, async () => {
-      const app = await startObserveExperiment(mode);
+      const app = await startObserveExperiment();
       try {
         const admin = (method, params) => localRequest(socketPath, adminTokenPath, '/v1/admin', method, params);
         const paired = await admin('pair', { name: 'read-only-' + mode });
@@ -67,7 +67,8 @@ test('read-only observation contract across supported transports', async t => {
         assert.match(plain.text, /allowed-marker/);
         assert.doesNotMatch(JSON.stringify(plain), /hidden-form-value|private-frame-marker/);
         const framed = await reader.observe({ ...handle, includeFrames: true });
-        assert.deepEqual(framed.frames, [{ origin: allowed.origin, text: 'visible-frame-marker' }]);
+        assert.deepEqual(framed.frames.map(({origin, text}) => ({origin, text})),
+          [{ origin: allowed.origin, text: 'visible-frame-marker' }]);
         await assert.rejects(owner.openPage(workspaceId, forbidden.origin), { code: 'origin_denied' });
         const operation = { documentId: authoritative.documentId, controlGeneration: authoritative.controlGeneration,
           operationId: 'save-' + mode, actions: [{ kind: 'click', ref: authoritative.elements[0].ref }] };

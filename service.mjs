@@ -1,4 +1,5 @@
 import { locale } from './i18n.mjs';
+import { readBodyText } from './request-body.mjs';
 import { limits } from './api-contract.mjs';
 import path from 'node:path';
 import { TabRecovery, restoreApprovedTabs } from './tab-recovery.mjs';
@@ -6,16 +7,18 @@ import { AccessRegistry } from './access-registry.mjs';
 import http from 'node:http';
 import net from 'node:net';
 import { createInterface } from 'node:readline';
-import { setTimeout as delay } from 'node:timers/promises';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { chmod, lstat, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
-import { launchBrowser } from './control.mjs';
 import { agentMethods } from './sdk.mjs';
 import { BrowserService } from './engine-service.mjs';
 import { desktopWorkspaces, workspaceSyncView } from './workspace-state.mjs';
 import { autoInstallSkillLinks } from './skill-links.mjs';
 import { socketPath, stateDir, tokenPath, adminTokenPath, pidPath } from './paths.mjs';
+import { errorEnvelope } from './error-envelope.mjs';
+import { createNativeCdpAdapter } from './native-cdp-adapter.mjs';
+import { createNativeBrowserSurface, launchNativeBrowser } from './native-browser-host.mjs';
+import { persistentEngineExecutable, persistentExtensionDir, persistentProfile, preparePersistentProfile } from './native-browser-config.mjs';
 
 function listen(server) {
   return new Promise((resolve, reject) => {
@@ -57,24 +60,13 @@ function validToken(header, expected) {
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
-async function readRequest(req) {
-  let size = 0;
-  const chunks = [];
-  for await (const chunk of req) {
-    size += chunk.length;
-    if (size > limits.requestBytes) throw new Error('request too large');
-    chunks.push(chunk);
-  }
-  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
-}
-
 function errorCode(error) {
   return typeof error?.code === 'string' && /^[a-z_]{1,64}$/i.test(error.code)
     ? error.code : 'operation_failed';
 }
 
 export async function startApplication({ headless = false, mode = 'service', onShow, onBar,
-  launchServiceBrowser = launchBrowser, readOnlyObserver, chromiumNetLog } = {}) {
+  launchServiceBrowser, readOnlyObserver, chromiumNetLog } = {}) {
   if (!['web', 'native', 'service', 'chromium'].includes(mode)) throw new Error('invalid_mode');
   await autoInstallSkillLinks();
   await mkdir(stateDir, { mode: 0o700, recursive: true });
@@ -83,7 +75,7 @@ export async function startApplication({ headless = false, mode = 'service', onS
   const authorization = Buffer.from('Bearer ' + token);
   const adminToken = randomBytes(32).toString('hex');
   let registry;
-  let browser, engine, studio, uiContext, page, shell, sharedContext;
+  let browser, engine, studio, uiContext, page, shell, sharedContext, nativeAdapter, nativeHost;
   let ready = false;
   let closing;
   let showing;
@@ -117,7 +109,7 @@ export async function startApplication({ headless = false, mode = 'service', onS
       return fail(403, 'forbidden', 'Local client authorization required');
     if (!ready) return fail(503, 'not_ready', 'Service is starting or stopping');
     let input;
-    try { input = await readRequest(req); }
+    try { input = JSON.parse(await readBodyText(req, limits.requestBytes)); }
     catch { return fail(400, 'invalid_request', 'Invalid JSON request or size limit exceeded'); }
     if (!input || typeof input !== 'object' || Array.isArray(input))
       return fail(400, 'invalid_request', 'Expected request object');
@@ -134,7 +126,8 @@ export async function startApplication({ headless = false, mode = 'service', onS
       reply(res, 200, { result: result ?? null });
     } catch (error) {
       const code = errorCode(error);
-      fail(400, code, code.replaceAll('_', ' '));
+      const detail = errorEnvelope(error, code);
+      reply(res, 400, { error: detail });
     }
   });
 
@@ -160,9 +153,11 @@ export async function startApplication({ headless = false, mode = 'service', onS
           if (engine.tabRecovery) engine.tabRecovery.closed = true;
           await engine.shutdown();
         }
+        if (nativeAdapter) await nativeAdapter.close().catch(() => {});
       } finally {
         await sharedContext?.close().catch(() => {});
         await browser?.close().catch(() => {});
+        if (nativeHost && !nativeHost.closed) await nativeHost.close().catch(() => {});
         await serverClosed;
         registry?.db.close();
         resolveClosed();
@@ -172,34 +167,28 @@ export async function startApplication({ headless = false, mode = 'service', onS
   }
   try {
     registry = new AccessRegistry(path.join(stateDir, 'open-browser-access.sqlite'));
-    if (mode === 'chromium') {
-      const { launchChromiumShell } = await import('./chromium-shell.mjs');
-      const { chromiumHost } = await import('./chromium-host.mjs');
-      const restoreSession = !!registry.db.prepare('SELECT 1 FROM resumable_tabs WHERE expires>? LIMIT 1').get(Date.now());
-      const launch = async () => {
-        // After SIGKILL the old browser can still be closing its profile.
-        const deadline = Date.now() + 5000;
-        for (;;) {
-          try { return await launchChromiumShell({headless,netLogPath:chromiumNetLog,restoreSession}); }
-          catch (error) {
-            if (Date.now() >= deadline || !/ProcessSingleton|SingletonLock|user data directory is already in use/i.test(error.message)) throw error;
-            await delay(200);
-          }
-        }
-      };
-      sharedContext = await launch();
-      try { shell = await chromiumHost(sharedContext); }
-      catch (error) {
-        if (error.code !== 'extension_reload') throw error;
-        await sharedContext.close();
-        sharedContext = await launch();
-        shell = await chromiumHost(sharedContext);
-      }
-      browser = sharedContext.browser();
-    } else {
-      browser = await launchServiceBrowser({ headless: mode === 'native' || headless });
-    }
-    engine = new BrowserService(browser, { concurrency: 4, sharedContext, tabRecovery:sharedContext && new TabRecovery(registry), readOnlyObserver, journalPath: path.join(stateDir, 'open-browser-receipts.sqlite'), releaseTab: shell?.releaseTab, setInputGuard: shell?.setInputGuard, withAgentInput: shell?.withAgentInput, inputGuardMode: shell?.inputGuardMode, groupTab: shell?.groupTab, onActivity: shell?.onActivity,
+    const { chromiumHost } = mode === 'chromium' ? await import('./chromium-host.mjs') : { chromiumHost: null };
+    const restoreSession = mode === 'chromium' && !!registry.db.prepare('SELECT 1 FROM resumable_tabs WHERE expires>? LIMIT 1').get(Date.now());
+    if (mode === 'chromium') await preparePersistentProfile(persistentProfile);
+    nativeHost = await launchNativeBrowser({
+      executablePath: mode === 'chromium' ? await persistentEngineExecutable() : undefined,
+      userDataDir: mode === 'chromium' ? persistentProfile : undefined,
+      headless: mode === 'native' || headless,
+      args: mode === 'chromium' ? ['--load-extension=' + persistentExtensionDir, '--window-size=1240,860',
+        ...(restoreSession ? ['--restore-last-session'] : []),
+        ...(process.platform === 'linux' ? ['--class=open-browser', '--name=open-browser'] : [])] : [],
+    });
+    const surface = await createNativeBrowserSurface(nativeHost);
+    browser = surface.browser;
+    // Only the persistent Chromium shell needs the default profile context
+    // for ordinary signed-in tabs. Headless service/web workers allocate an
+    // isolated browser context per workspace so tenant sessions cannot share
+    // cookies or storage.
+    sharedContext = mode === 'chromium' ? surface.context : undefined;
+    if (chromiumHost) shell = await chromiumHost(sharedContext);
+    nativeAdapter = await createNativeCdpAdapter(browser, {portFile: nativeHost.portFile});
+    const effectiveObserver = readOnlyObserver || ((tab, origins, options) => nativeAdapter.observe(tab, origins, options));
+    engine = new BrowserService(browser, { concurrency: 4, sharedContext, nativeAdapter, tabRecovery:sharedContext && new TabRecovery(registry), readOnlyObserver: effectiveObserver, journalPath: path.join(stateDir, 'open-browser-receipts.sqlite'), releaseTab: shell?.releaseTab, setInputGuard: shell?.setInputGuard, withAgentInput: shell?.withAgentInput, inputGuardMode: shell?.inputGuardMode, groupTab: shell?.groupTab, onActivity: shell?.onActivity,
       onActionTarget: shell?.onActionTarget });
     if (sharedContext) await restoreApprovedTabs(engine, registry);
     const call = async (method, params = {}) => {

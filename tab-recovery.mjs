@@ -1,19 +1,63 @@
 import {createHash} from 'node:crypto';
 
+const defaultIdentifyTimeoutMs = 1500;
+const wakeIdentifyTimeoutMs = 2500;
+const maxDeferredWakeTabs = 8;
+const maxDeferredWakeBudgetMs = 7000;
+
+function isTimeoutError(error) {
+  return error?.code === 'cdp_timeout' || error?.code === 'timeout' || /timed out/i.test(String(error?.message || ''));
+}
+
 // Read the browser-generated navigation entry in a fresh isolated world.
 // Page scripts cannot substitute a value for this getter.
-async function identify(page) {
-  const cdp = await page.context().newCDPSession(page);
-  try {
-    const {frameTree} = await cdp.send('Page.getFrameTree');
-    const {executionContextId} = await cdp.send('Page.createIsolatedWorld',{frameId:frameTree.frame.id,worldName:'open-browser-resume'});
-    const {result} = await cdp.send('Runtime.evaluate',{contextId:executionContextId,
-      expression:'window.navigation?.currentEntry?.key'});
-    if (typeof result.value !== 'string' || !/^[a-f0-9-]{36}$/i.test(result.value)) return null;
-    const {targetInfo} = await cdp.send('Target.getTargetInfo');
-    return {page, targetId:targetInfo.targetId, origin:URL.parse(targetInfo.url)?.origin,
-      entry:createHash('sha256').update(result.value).digest('hex')};
-  } finally { await cdp.detach().catch(() => {}); }
+async function identify(page, {timeoutMs = defaultIdentifyTimeoutMs, includeVisibility = false} = {}) {
+  const native = page?.nativePage;
+  if (!native?.send) throw Object.assign(new Error('Native page is unavailable'), {code:'native_cdp_required'});
+  const send = (method, params = {}) => native.send(method, params, {timeoutMs});
+  const {frameTree} = await send('Page.getFrameTree');
+  const {executionContextId} = await send('Page.createIsolatedWorld', {frameId:frameTree.frame.id, worldName:'open-browser-resume'});
+  const {result} = await send('Runtime.evaluate', {
+    contextId:executionContextId,
+    returnByValue:true,
+    expression:includeVisibility
+      ? '({key:window.navigation?.currentEntry?.key, visible:document.visibilityState === "visible"})'
+      : 'window.navigation?.currentEntry?.key',
+  });
+  const key = includeVisibility ? result?.value?.key : result?.value;
+  if (typeof key !== 'string' || !/^[a-f0-9-]{36}$/i.test(key)) return null;
+  const {targetInfo} = await send('Target.getTargetInfo');
+  return {
+    page,
+    targetId:targetInfo.targetId,
+    origin:URL.parse(targetInfo.url)?.origin,
+    entry:createHash('sha256').update(key).digest('hex'),
+    ...(includeVisibility ? {visible:Boolean(result?.value?.visible)} : {}),
+  };
+}
+
+async function isPageVisible(page, timeoutMs = 400) {
+  const native = page?.nativePage;
+  if (!native?.send) return false;
+  const send = (method, params = {}) => native.send(method, params, {timeoutMs});
+  const {frameTree} = await send('Page.getFrameTree');
+  const {executionContextId} = await send('Page.createIsolatedWorld', {frameId:frameTree.frame.id, worldName:'open-browser-resume-vis'});
+  const {result} = await send('Runtime.evaluate', {
+    contextId:executionContextId,
+    returnByValue:true,
+    expression:'document.visibilityState === "visible"',
+  });
+  return result?.value === true;
+}
+
+async function activatePage(engine, page, timeoutMs = 1500) {
+  const targetId = page?.nativePage?.targetId;
+  const connection = engine?.sharedContext?.host?.connection;
+  if (targetId && connection) {
+    await connection.send('Target.activateTarget', {targetId}, {timeoutMs});
+    return;
+  }
+  await page?.bringToFront?.();
 }
 
 // Only the hash of the browser's own history entry is durable. Keep the
@@ -46,7 +90,7 @@ export class TabRecovery {
       const documentId = tab.documentId;
       state.documentId = documentId;
       state.identity = null;
-      state.pending = identify(tab.page).catch(() => null).then(identity => {
+      state.pending = identify(tab.page, {timeoutMs:3000}).catch(() => null).then(identity => {
         if (state.documentId !== documentId) return;
         state.pending = null;
         if (!this.closed && identity && tab.documentId === documentId && ws.pages.get(tab.id) === tab &&
@@ -74,8 +118,69 @@ export async function restoreApprovedTabs(engine, registry) {
   const consume = registry.db.prepare('DELETE FROM resumable_tabs WHERE task=?');
   if (!rows.length) return;
   const origins = new Set(rows.map(row => row.origin));
-  const candidates = await Promise.all(engine.sharedContext.pages()
-    .filter(page => origins.has(URL.parse(page.url())?.origin)).map(page => identify(page).catch(() => null)));
+  const pages = engine.sharedContext.pages();
+  await Promise.all(pages
+    .filter(page => !URL.parse(page.url())?.origin)
+    .map(page => page.refreshInfo?.().catch(() => {})));
+  const originPages = pages.filter(page => origins.has(URL.parse(page.url())?.origin));
+  const probed = await Promise.all(originPages.map(async page => {
+    try {
+      const identity = await identify(page, {timeoutMs:defaultIdentifyTimeoutMs, includeVisibility:true});
+      return {page, identity, timedOut:false};
+    } catch (error) {
+      return {page, identity:null, timedOut:isTimeoutError(error)};
+    }
+  }));
+  const candidates = probed.map(item => item.identity).filter(Boolean);
+  const deferredByOrigin = new Map();
+  for (const item of probed) {
+    if (!item.timedOut) continue;
+    const origin = URL.parse(item.page.url())?.origin;
+    if (!origin) continue;
+    const list = deferredByOrigin.get(origin) || [];
+    list.push(item.page);
+    deferredByOrigin.set(origin, list);
+  }
+  const unmatchedOrigins = new Set(rows
+    .filter(row => !candidates.some(item => item.origin === row.origin && item.entry === row.entry))
+    .map(row => row.origin));
+  const toWake = [...unmatchedOrigins]
+    .flatMap(origin => deferredByOrigin.get(origin) || [])
+    .slice(0, maxDeferredWakeTabs);
+  if (toWake.length) {
+    // A renderer can time out while its target is still the foreground tab.
+    // Probe visibility independently before waking any candidate so the
+    // temporary activation below can return focus to the page the user had
+    // selected. The identity probe is deliberately kept separate because it
+    // also reads navigation state and can be slower on a deferred renderer.
+    let previousActive = candidates.find(item => item.visible)?.page || null;
+    if (!previousActive) {
+      previousActive = await Promise.any(originPages.map(async page => {
+        if (await isPageVisible(page, 400)) return page;
+        throw new Error('not_visible');
+      })).catch(() => null);
+    }
+    if (!previousActive) {
+      const others = pages.filter(page => !originPages.includes(page));
+      if (others.length) {
+        previousActive = await Promise.any(others.map(async page => {
+          if (await isPageVisible(page, 400)) return page;
+          throw new Error('not_visible');
+        })).catch(() => null);
+      }
+    }
+    const deadline = Date.now() + maxDeferredWakeBudgetMs;
+    try {
+      for (const page of toWake) {
+        if (Date.now() >= deadline) break;
+        await activatePage(engine, page, 1500).catch(() => {});
+        const identity = await identify(page, {timeoutMs:wakeIdentifyTimeoutMs}).catch(() => null);
+        if (identity) candidates.push(identity);
+      }
+    } finally {
+      if (previousActive) await activatePage(engine, previousActive, 1500).catch(() => {});
+    }
+  }
   for (const row of rows) {
     const matches = candidates.filter(item => item?.origin === row.origin && item.entry === row.entry);
     if (matches.length !== 1 || registry.hasDelegates(row.task)) {
@@ -89,7 +194,7 @@ export async function restoreApprovedTabs(engine, registry) {
       ws = engine.workspaces.get(row.task);
       const offer = await engine.call('offerCurrentTab',{workspaceId:row.task,targetId:match.targetId,
         origin:row.origin,resumeOnRestart:true},row.owner,'desktop');
-      if ((await identify(match.page))?.entry !== row.entry || !ws.offer) throw Error('navigation_changed');
+      if ((await identify(match.page, {timeoutMs:wakeIdentifyTimeoutMs}))?.entry !== row.entry || !ws.offer) throw Error('navigation_changed');
       ws.offer.restoredPageId = row.page;
       await registry.call(engine,row.owner,'adoptCurrentTab',{workspaceId:row.task,adoptionToken:offer.adoptionToken});
     } catch {

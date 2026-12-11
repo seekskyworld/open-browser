@@ -1,50 +1,206 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { chooseGrantedFile } from './uploads.mjs';
-import { inspectDocument, observationDelta } from './page-observation.mjs';
+import { observationDelta } from './page-observation.mjs';
 import { rememberBlock } from './network-policy.mjs';
-import { ServiceError, fail, redact, requirePageOrigin, webOrigin } from './workspace-state.mjs';
+import { fail, requirePageOrigin, webOrigin } from './workspace-state.mjs';
 
 async function trackNavigation(tab) {
-  if (tab.navigation) return tab.navigation;
-  if (!tab.networkSession && !tab.summarySession)
-    tab.summarySession = await tab.page.context().newCDPSession(tab.page);
-  const session=tab.networkSession ?? tab.summarySession;
-  await session.send('Page.enable');
+  if (tab.actionNavigation) return tab.actionNavigation;
+  const page = tab.nativePage || tab.page?.nativePage;
+  if (!page) fail('native_cdp_required');
+  await page.enablePageEvents();
   const navigation={documents:0,routes:0};
   let mainFrame;
-  session.on('Page.frameNavigated', ({frame})=>{
-    if(!frame.parentId) {mainFrame=frame.id; navigation.documents++;}
-  });
-  session.on('Page.navigatedWithinDocument', ({frameId})=>{
-    if(frameId===mainFrame) navigation.routes++;
-  });
-  const {frameTree}=await session.send('Page.getFrameTree');
+  const onEvent = event => {
+    if (event?.method === 'Page.frameNavigated' && !event.params?.frame?.parentId) {
+      mainFrame = event.params.frame.id;
+      navigation.documents++;
+    } else if (event?.method === 'Page.navigatedWithinDocument' && event.params?.frameId === mainFrame) {
+      navigation.routes++;
+    }
+  };
+  page.on('cdpEvent', onEvent);
+  const frameTree=await page.frameTree();
   mainFrame=frameTree.frame.id;
-  tab.navigation=navigation;
+  tab.actionNavigation=navigation;
+  tab.actionNavigationCleanup=() => page.off('cdpEvent', onEvent);
   return navigation;
-}
-
-function readCheckState(node) {
-  const control = node.control ?? node;
-  if (control.matches('input[type="checkbox"],input[type="radio"]'))
-    return control.type === 'checkbox' && control.indeterminate ? 'mixed' : control.checked;
-  const state = control.getAttribute('aria-checked');
-  return state === 'true' ? true : state === 'false' ? false : state === 'mixed' ? state : null;
-}
-
-async function fillOutcome(handle, expected, credential) {
-  const actual = await handle.inputValue();
-  const type = await handle.getAttribute('type');
-  if (credential || type === 'password') return actual === expected ? 'exact' : actual ? 'transformed' : 'unchanged';
-  if (actual === expected) return 'exact';
-  if (actual.trim() === expected.trim()) return 'equivalent';
-  if (actual.includes(expected) || expected.includes(actual)) return 'appended';
-  return actual ? 'transformed' : 'unchanged';
 }
 
 async function agentDispatch(service, tab, work) {
   return service.withAgentInput ? service.withAgentInput(tab, work) : work();
+}
+
+async function performNativeBasicAction(service, ws, tab, action, op, documentId, controlGeneration, origin) {
+  const adapter = service.nativeAdapter;
+  if ((!adapter?.nativeAction && !(adapter?.upload && action.kind === 'upload')) || ['spatial', 'wait'].includes(action.kind)) return false;
+  const nativeRef = tab.nativeRefs?.get(action.ref) ?? tab.nativeFrameRefs?.get(action.ref);
+  const actor = service.actors?.getStore?.();
+  const refActor = tab.nativeRefActors?.get(action.ref) ?? tab.nativeFrameRefActors?.get(action.ref);
+  if (refActor !== undefined && refActor !== actor) fail('stale_ref');
+  if (!nativeRef || !(action.kind === 'upload' || ['click', 'doubleClick', 'hover', 'press', 'scroll', 'drag', 'fill', 'fillCredential', 'select', 'setChecked'].includes(action.kind))) return false;
+  service.requireControl(ws, controlGeneration);
+  requirePageOrigin(ws, tab);
+  if (tab.documentId !== documentId) fail('stale_document');
+  if (action.kind === 'upload') {
+    const grant = ws.uploads.get(ws, tab, action.fileId);
+    beforeDispatch(service, ws, tab, op, documentId, controlGeneration);
+    try {
+      await agentDispatch(service, tab, () => adapter.upload(tab, nativeRef, grant));
+      ws.uploads.remove(action.fileId);
+    } catch (error) {
+      if (!op.dispatched) throw error;
+      tab.needsSubmissionReview = true;
+      Object.assign(op.receipt, {state:'outcome_unknown', phase:'outcome_unknown', error:'inspect_before_retry'});
+      return true;
+    }
+    op.dispatched = false;
+    op.receipt.completedSteps++;
+    op.receipt.phase = 'verifying';
+    service.store.save(ws.owner, ws.id, op.digest, op.receipt);
+    service.notify(ws);
+    return true;
+  }
+  const nativeOrigin = tab.nativeRefOrigins?.get(action.ref) || tab.nativeFrameRefOrigins?.get(action.ref) || origin;
+  let value = action.value;
+  if (action.kind === 'fillCredential') {
+    value = ws.credentials.get(nativeOrigin + '\n' + action.credentialRef);
+    if (value === undefined) {
+      Object.assign(op.receipt, {state:'failed', phase:'failed', error:'credential_required', credentialRef:action.credentialRef});
+      ws.credentialRequests.set(tab.id, {origin:nativeOrigin, credentialRef:action.credentialRef, pageId:tab.id,
+        operationId:op.receipt.operationId, documentId, controlGeneration});
+      return true;
+    }
+  }
+  if (action.kind === 'drag') {
+    const destination = tab.nativeRefs?.get(action.toRef) ?? tab.nativeFrameRefs?.get(action.toRef);
+    if (!destination) fail('stale_ref');
+    const destinationState = await adapter.targetState?.(tab, destination, 'drag');
+    if (destinationState?.code) fail(destinationState.code);
+    action = {...action, toRef: destination};
+  }
+  if (action.kind === 'click') {
+    const target = await adapter.linkTarget?.(tab, nativeRef);
+    if (target) {
+      const targetOrigin = webOrigin(target);
+      if (!ws.origins.has(targetOrigin)) {
+        rememberBlock(ws, targetOrigin, 'navigation', 'document', 'origin_denied');
+        fail('origin_denied');
+      }
+      const lease = {token: randomUUID(), op, generation: controlGeneration, origin,
+        documentId, armDeadline: Date.now() + 7500};
+      beforeDispatch(service, ws, tab, op, documentId, controlGeneration);
+      await service.openPopup(ws, tab, lease, target);
+      op.dispatched = false;
+      op.receipt.completedSteps++;
+      op.receipt.phase = 'verifying';
+      service.store.save(ws.owner, ws.id, op.digest, op.receipt);
+      service.notify(ws);
+      return true;
+    }
+  }
+  // A native target can be visible while temporarily disabled, for example
+  // while a form submission or a user handoff is in flight. Keep the action
+  // in the same bounded actionability window as the old semantic path so a
+  // handoff cancels the pending operation instead of turning a transient
+  // disabled state into a permanent target_not_actionable failure.
+  const actionabilityDeadline = Math.min(Date.now() + 5000, op.deadline ?? Infinity);
+  let state;
+  while (true) {
+    state = await adapter.targetState?.(tab, nativeRef, action.kind);
+    // Handoff aborts a queued native action and rotates the workspace
+    // generation. Check the operation cancellation before validating that
+    // generation so a target that is still disabled reports the committed
+    // cancellation instead of a misleading stale-control failure.
+    if (op.cancel) fail('operation_cancelled');
+    if (!state?.code || state.code !== 'target_not_actionable') break;
+    ensureBudget(op);
+    service.requireControl(ws, controlGeneration);
+    if (tab.documentId !== documentId) fail('stale_document');
+    const remaining = actionabilityDeadline - Date.now();
+    if (remaining <= 0) fail('target_not_actionable');
+    try {
+      await delay(Math.min(40, remaining), undefined, {signal: op.controller.signal});
+    } catch (error) {
+      if (op.cancel) fail('operation_cancelled');
+      throw error;
+    }
+  }
+  if (state?.code) {
+    if (state.code === 'target_obscured' && state.obstruction) {
+      tab.actionObstruction = {operationId: op.receipt.operationId, documentId, controlGeneration,
+        origin, obstruction: {...state.obstruction, inputGuard: ws.inputGuardMode || 'unavailable'}};
+    }
+    fail(state.code);
+  }
+  service.notifyNativeTarget(ws, tab, nativeRef, documentId, controlGeneration, origin, action.kind);
+  action = value === undefined || action.kind !== 'fillCredential' ? action : {...action, value};
+  if (action.kind === 'fill' || action.kind === 'fillCredential') action = {...action, value};
+  let lease;
+  if (action.kind === 'click' && adapter.armPopup) {
+    lease = {token:randomUUID(), op, generation:controlGeneration, origin, documentId, armDeadline:Date.now() + 7500};
+    await adapter.armPopup(tab, lease.token);
+    tab.popupLease = lease;
+  }
+  beforeDispatch(service, ws, tab, op, documentId, controlGeneration);
+  try {
+    await agentDispatch(service, tab, () => adapter.nativeAction(tab, nativeRef, action));
+    if (lease?.opening) await lease.opening;
+  } catch (error) {
+    if (error?.code === 'target_obscured' && error.obstruction) {
+      tab.actionObstruction = {operationId: op.receipt.operationId, documentId, controlGeneration,
+        origin, obstruction: {...error.obstruction, inputGuard: ws.inputGuardMode || 'unavailable'}};
+    }
+    if (!op.dispatched || ['stale_ref', 'target_obscured', 'target_not_actionable', 'invalid_actions', 'credential_ref_required'].includes(error?.code)) throw error;
+    tab.needsSubmissionReview = true;
+    Object.assign(op.receipt, {state:'outcome_unknown', phase:'outcome_unknown', error:'inspect_before_retry'});
+    return true;
+  } finally {
+    if (lease && tab.popupLease === lease) {
+      // A trusted click may schedule window.open from a short timer. Keep the
+      // opener lease alive through that bounded window, then retire it even if
+      // the page never opens a popup. Clearing it immediately drops delayed
+      // popups before their binding callback reaches the service.
+      const remaining = Math.max(0, lease.armDeadline - Date.now());
+      if (remaining) {
+        lease.expiryTimer = setTimeout(() => {
+          if (tab.popupLease === lease) tab.popupLease = undefined;
+        }, remaining);
+        lease.expiryTimer.unref?.();
+      } else tab.popupLease = undefined;
+    }
+  }
+  if (action.kind === 'fill' || action.kind === 'fillCredential') op.receipt.fillOutcome = 'exact';
+  op.receipt.completedSteps++;
+  op.receipt.phase = 'verifying';
+  op.dispatched = false;
+  service.store.save(ws.owner, ws.id, op.digest, op.receipt);
+  service.notify(ws);
+  return true;
+}
+
+async function performNativeWait(service, ws, tab, action, op, documentId, controlGeneration, navigationStart, allowDocumentChange = false) {
+  const adapter = service.nativeAdapter;
+  if (!adapter?.waitForCondition) return false;
+  const deadline = Date.now() + (action.timeoutMs ?? 5000);
+  while (true) {
+    if (op.cancel) fail('operation_cancelled');
+    ensureBudget(op);
+    service.requireControl(ws, controlGeneration);
+    requirePageOrigin(ws, tab);
+    if (!allowDocumentChange && tab.documentId !== documentId) fail('stale_document');
+    const stepTimeoutMs = Math.max(1, Math.min(deadline - Date.now(), op.deadline === undefined ? Infinity : op.deadline - Date.now()));
+    const matched = action.navigation
+      ? (tab.actionNavigation && (tab.actionNavigation.documents > navigationStart.documents || tab.actionNavigation.routes > navigationStart.routes))
+      : await adapter.waitForCondition(tab, [...ws.origins], action, {timeoutMs: stepTimeoutMs, signal: op.controller.signal});
+    if (op.cancel) fail('operation_cancelled');
+    if (matched) return true;
+    ensureBudget(op);
+    if (Date.now() >= deadline) fail('wait_timeout');
+    const remaining = Math.min(deadline - Date.now(), op.deadline === undefined ? Infinity : op.deadline - Date.now());
+    if (remaining <= 0) fail('run_timeout');
+    await delay(Math.min(100, remaining), undefined, {signal:op.controller.signal}).catch(() => {});
+  }
 }
 
 function beforeDispatch(service, ws, tab, op, documentId, generation) {
@@ -54,7 +210,7 @@ function beforeDispatch(service, ws, tab, op, documentId, generation) {
   requirePageOrigin(ws, tab);
   if (tab.documentId !== documentId) fail('stale_document');
   op.receipt.phase = 'dispatching';
-  // Persist before entering Playwright. A process crash must never turn an
+  // Persist before entering the browser. A process crash must never turn an
   // unacknowledged submission into permission to send it a second time.
   service.store.save(ws.owner, ws.id, op.digest, op.receipt, true);
   op.dispatched = true;
@@ -65,102 +221,28 @@ function ensureBudget(op) {
   if (op.deadline !== undefined && Date.now() >= op.deadline) fail('run_timeout');
 }
 
-async function armClickProbe(handle, expectedClicks) {
-  const id = randomUUID();
-  await handle.evaluate((node, { id: probeId, count }) => {
-    const key = '__openBrowserClickProbes';
-    const probes = node.ownerDocument[key] || (node.ownerDocument[key] = Object.create(null));
-    const probe = { seen: 0 };
-    probe.handler = event => {
-      if (!event.isTrusted || !(event.target === node || node.contains(event.target))) return;
-      probe.seen++;
-      if (probe.seen >= count) {
-        node.ownerDocument.removeEventListener('click', probe.handler, true);
-        delete probes[probeId];
-      }
-    };
-    probes[probeId] = probe;
-    node.ownerDocument.addEventListener('click', probe.handler, true);
-    setTimeout(() => {
-      node.ownerDocument.removeEventListener('click', probe.handler, true);
-      delete probes[probeId];
-    }, 5000);
-  }, { id, count: expectedClicks });
-  return id;
+function outcomeAfter(before, after) {
+  const comparable = before?.documentId === after.documentId;
+  const delta = comparable ? observationDelta(before, after) : {
+    textChanged: Boolean(before && before.text !== after.text),
+    ...(after.text && {text: after.text}),
+    added: after.elements.slice(0, 64).map(({role, name}) => ({role, name})),
+    removed: [],
+  };
+  const trim = value => value && {
+    ...(value.ref && {ref:value.ref}), ...(value.role && {role:value.role.slice(0,80)}),
+    ...(value.name && {name:value.name.slice(0,160)}),
+    ...Object.fromEntries(['checked','pressed','expanded','selected','valueNow','valueMin','valueMax',
+      'level','positionInSet','setSize','orientation'].filter(key => value[key] !== undefined).map(key => [key,value[key]])),
+  };
+  return { documentId: after.documentId, verifiedAt: new Date().toISOString(),
+    textChanged: delta.textChanged, ...(delta.text && {text:delta.text.slice(0,512)}),
+    ...(delta.changed && {changed:delta.changed.map(trim).filter(Boolean).slice(0,64)}),
+    added:delta.added.map(trim).filter(Boolean).slice(0,64),
+    removed:delta.removed.map(trim).filter(Boolean).slice(0,64) };
 }
 
-async function consumeClickProbe(handle, probeId, expectedClicks) {
-  try {
-    return await handle.evaluate((node, { id, count }) => {
-      const probes = node.ownerDocument.__openBrowserClickProbes;
-      const probe = probes?.[id];
-      if (!probe) return false;
-      node.ownerDocument.removeEventListener('click', probe.handler, true);
-      delete probes[id];
-      return probe.seen >= count;
-    }, { id: probeId, count: expectedClicks });
-  } catch { return false; }
-}
-
-// Report only geometry and a small vocabulary of roles from the target frame.
-function inspectObstruction(target) {
-  const rect = target.getBoundingClientRect();
-  const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
-  const blocked = hit && hit !== target && !target.contains(hit);
-  const element = blocked && ['button','div','dialog','section','aside','iframe'].includes(hit.localName)
-    ? hit.localName : blocked ? 'other' : 'unknown';
-  const dialog = blocked && hit.closest('dialog,[role="dialog"],[role="alertdialog"],[aria-modal="true"]');
-  const bounds = r => ({x:r.x,y:r.y,width:r.width,height:r.height});
-  return {targetBounds:bounds(rect), element, inDialog:!!dialog,
-    cause:dialog ? 'foreground_dialog' : blocked ? 'element_intercepts_pointer' : 'unknown',
-    nextAction:dialog ? 'inspect_dialog' : 'observe_target',
-    ...(dialog && {dialogBounds:bounds(dialog.getBoundingClientRect())})};
-}
-
-async function waitActionable(service, ws, tab, op, el, kind, documentId, generation) {
-  if (op.receipt.phase !== 'actionability') {
-    op.receipt.phase = 'actionability';
-    service.store.save(ws.owner, ws.id, op.digest, op.receipt);
-    service.notify(ws);
-  }
-  const deadline = Math.min(Date.now() + 5000, op.deadline ?? Infinity);
-  let obscured = false;
-  while (!op.cancel) {
-    ensureBudget(op);
-    service.requireControl(ws, generation);
-    if (tab.documentId !== documentId) fail('stale_document');
-    const pointerAction = ['click', 'doubleClick', 'hover', 'drag', 'press', 'scroll'].includes(kind);
-    if (pointerAction) {
-      // Trial performs Chromium's hit, visibility, enabled and stability checks in
-      // one Playwright call. Avoid separate visibility and enabled RPCs for the
-      // common pointer path.
-      try {
-        // Bound each trial so a human takeover can drain a blocked click promptly.
-        const timeout = Math.max(1, Math.min(350, deadline - Date.now()));
-        if (kind === 'hover') await el.hover({trial:true, timeout});
-        else await el.click({trial:true, timeout});
-        return;
-      } catch (error) {
-        if (error.name !== 'TimeoutError') throw error;
-        if (!await el.evaluate(node => node.isConnected).catch(() => false)) fail('stale_ref');
-        if (op.cancel) fail('operation_cancelled');
-        if (error.message.includes('intercepts pointer events')) obscured = true;
-        if (Date.now() >= deadline) fail(obscured ? 'target_obscured' : 'target_not_actionable');
-        await delay(40, undefined, {signal:op.controller.signal});
-        continue;
-      }
-    }
-    const visible = await el.isVisible();
-    if (!visible && await el.evaluate(node => !node.isConnected)) fail('stale_ref');
-    if (visible && !pointerAction && await el.isEditable()) return;
-    if (Date.now() >= deadline) fail('timeout');
-    await delay(40, undefined, {signal:op.controller.signal});
-  }
-  fail('operation_cancelled');
-}
-
-export async function perform(service, ws, tab, { documentId, controlGeneration, actions, observeAfter, observationOptions }, op, { finalize = true } = {}) {
-  const before = tab.lastObservation;
+export async function perform(service, ws, tab, { documentId, controlGeneration, actions, observeAfter, observationOptions }, op, { finalize = true, before = tab.lastObservation } = {}) {
   const receipt = op.receipt;
   if (op.cancel) { receipt.state = 'cancelled'; receipt.phase = 'cancelled'; return; }
   receipt.state = 'running';
@@ -185,42 +267,15 @@ export async function perform(service, ws, tab, { documentId, controlGeneration,
         service.store.save(ws.owner, ws.id, op.digest, receipt);
         service.notify(ws);
       }
-      const deadline = Date.now() + (action.timeoutMs ?? 5000);
-      for (;;) {
-        ensureBudget(op);
-        if (op.cancel || op.controller.signal.aborted) { receipt.state = 'cancelled'; receipt.phase = 'cancelled'; return; }
-        service.requireControl(ws, controlGeneration);
-        requirePageOrigin(ws, tab);
-        if (!followNavigation && tab.documentId !== documentId) fail('stale_document');
-        let matched;
-        try {
-          if (action.url) matched = tab.page.url() === action.url;
-          else if(action.navigation) {
-            receipt.navigation=tab.navigation.documents!==navigationStart.documents ? 'document_committed' :
-              tab.navigation.routes!==navigationStart.routes ?
-                'same_document' : 'not_committed';
-            matched=receipt.navigation!=='not_committed';
-          } else if(action.absent || (action.element && Object.keys(action.element).length>2)) {
-            const {role,name,...expected}=action.element ?? action.absent;
-            const match=await tab.page.evaluate(inspectDocument,{locator:{role,name},summaryOnly:true,origins:[...ws.origins]});
-            matched=!!match && (action.absent ? match.match.count===0 : match.match.count===1 &&
-              Object.entries(expected).every(([key,value])=>match.details[0][key]===value));
-          } else if (action.element) matched = await tab.page.getByRole(action.element.role,
-            {name:action.element.name,exact:true}).first().isVisible();
-          else matched = redact(ws,await tab.page.evaluate(inspectDocument,true)).includes(action.text);
-        } catch (error) {
-          if (!followNavigation || !/context was destroyed|navigation/i.test(error.message)) throw error;
-        }
-        service.requireControl(ws,controlGeneration);
-        requirePageOrigin(ws,tab);
-        if (matched) break;
-        if (Date.now() >= deadline) fail('wait_timeout');
-        const remaining = Math.min(deadline - Date.now(), op.deadline === undefined ? Infinity : op.deadline - Date.now());
-        if (remaining <= 0) fail('run_timeout');
-        await delay(Math.min(100, remaining), undefined, { signal: op.controller.signal }).catch(() => {});
+      if (await performNativeWait(service, ws, tab, action, op, documentId, controlGeneration, navigationStart, followNavigation)) {
+        receipt.completedSteps++;
+        service.notify(ws);
+        continue;
       }
-      receipt.completedSteps++;
-      service.notify(ws);
+      fail('native_wait_required');
+    }
+    if (await performNativeBasicAction(service, ws, tab, action, op, documentId, controlGeneration, origin)) {
+      if (!['running', 'queued'].includes(op.receipt.state)) return;
       continue;
     }
     if (action.kind === 'spatial') {
@@ -239,162 +294,55 @@ export async function perform(service, ws, tab, { documentId, controlGeneration,
       service.notify(ws);
       continue;
     }
-    const frameEntry=tab.frameRefs.get(action.ref);
-    const el=frameEntry?.handle ?? tab.refs.get(action.ref);
-    if (!el) fail('stale_ref');
-    let destination;
-    if (action.kind === 'drag') {
-      const destinationFrame = tab.frameRefs.get(action.toRef);
-      destination = destinationFrame?.handle ?? tab.refs.get(action.toRef);
-      if (!destination || destinationFrame || frameEntry) fail('invalid_actions');
-      await service.checkSemanticTarget(ws, tab, action.toRef, null, destination, 'click');
-    }
-    let value = action.value;
-    if (action.kind === 'fillCredential') {
-      const targetOrigin=frameEntry?.document.origin ?? origin;
-      value=ws.credentials.get(targetOrigin+'\n'+action.credentialRef);
-      if (value === undefined) {
-        Object.assign(receipt, { state: 'failed', phase: 'failed', error: 'credential_required', credentialRef: action.credentialRef });
-        ws.credentialRequests.set(tab.id, {
-          origin:targetOrigin,...(frameEntry && {frameId:frameEntry.document.frameId}),credentialRef:action.credentialRef,pageId: tab.id, operationId: receipt.operationId, documentId, controlGeneration,
-        });
-        return;
-      }
-    }
-    service.requireControl(ws, controlGeneration);
-    requirePageOrigin(ws, tab);
-    if (tab.documentId !== documentId) fail('stale_document');
-    if (op.cancel) { receipt.state = 'cancelled'; receipt.phase = 'cancelled'; return; }
-    let clickProbe;
-    try {
-      if (action.kind === 'upload') {
-        if (frameEntry) fail('file_origin_mismatch');
-        try { ws.uploads.get(ws,tab,action.fileId); } catch(error) { fail(error.code); }
-        await waitActionable(service, ws,tab,op,el,'click',documentId,controlGeneration);
-        await service.checkSemanticTarget(ws,tab,action.ref,frameEntry,el,'click');
-        await chooseGrantedFile(ws,tab,el,action.fileId,
-          ()=>beforeDispatch(service, ws,tab,op,documentId,controlGeneration),
-          work => agentDispatch(service, tab, work),
-          ()=>{ service.requireControl(ws,controlGeneration); if (op.cancel) fail('operation_cancelled'); });
-      } else if (action.kind === 'setChecked') {
-        const state = await el.evaluate(readCheckState);
-        if (state === null) fail('invalid_actions');
-        if (state !== action.checked) {
-          if(!action.checked && await el.evaluate(node=>(node.control ?? node).matches('input[type="radio"],[role="radio"]')))
-            fail('invalid_actions');
-          await waitActionable(service, ws,tab,op,el,'click',documentId,controlGeneration);
-          await service.checkSemanticTarget(ws,tab,action.ref,frameEntry,el,action.kind);
-          if (await el.evaluate(readCheckState) !== action.checked) {
-            beforeDispatch(service, ws,tab,op,documentId,controlGeneration);
-            await agentDispatch(service, tab, () => el.click({timeout:5000}));
-            if (await el.evaluate(readCheckState) !== action.checked) fail('state_mismatch');
-          }
-        }
-      } else if (action.kind === 'click') {
-        const target = service.sharedContext && await el.evaluate(node =>
-          node.matches('a[href]') && node.target.toLowerCase() === '_blank' ? node.href : null);
-        service.requireControl(ws, controlGeneration);
-        requirePageOrigin(ws, tab);
-        if (tab.documentId !== documentId) fail('stale_document');
-        if (op.cancel) { receipt.state = 'cancelled'; receipt.phase = 'cancelled'; return; }
-        if (target && !ws.origins.has(webOrigin(target))) {
-          rememberBlock(ws, webOrigin(target), 'navigation', 'document', 'origin_denied');
-          fail('origin_denied');
-        }
-        service.notifyTarget(ws, tab, el, documentId, controlGeneration, origin, action.kind);
-        await waitActionable(service, ws, tab, op, el, action.kind, documentId, controlGeneration);
-        await service.checkSemanticTarget(ws,tab,action.ref,frameEntry,el,action.kind);
-        clickProbe = await armClickProbe(el, 1);
-        const lease={token:randomUUID(),op,generation:controlGeneration,origin,documentId,armDeadline:Date.now()+7500};
-        if (target && !frameEntry) {
-          beforeDispatch(service, ws,tab,op,documentId,controlGeneration);
-          await service.openPopup(ws,tab,lease,target);
-        } else {
-          if (!frameEntry) {
-            await tab.page.evaluate(token=>window.__openBrowserArmPopup?.(token),lease.token);
-            service.requireControl(ws,controlGeneration);
-            if (tab.documentId!==documentId || op.cancel) fail('stale_document');
-            tab.popupLease=lease;
-          }
-          beforeDispatch(service, ws,tab,op,documentId,controlGeneration);
-          // Chromium pauses JavaScript inside a modal. A handoff must finish
-          // while the user is still deciding how to answer it.
-          let interrupt;
-          const suspended = new Promise((_,reject) => {
-            interrupt = () => { if (tab.dialog) reject(new ServiceError('operation_cancelled')); };
-            op.controller.signal.addEventListener('abort',interrupt,{once:true});
-          });
-          try { await agentDispatch(service, tab, () => Promise.race([el.click({timeout:5000,noWaitAfter:!!navigationStart}), suspended])); }
-          finally { op.controller.signal.removeEventListener('abort',interrupt); }
-          if (lease.opening) await lease.opening;
-        }
-      } else if (action.kind === 'doubleClick' || action.kind === 'hover' || action.kind === 'press' || action.kind === 'scroll' || action.kind === 'drag') {
-        service.notifyTarget(ws, tab, el, documentId, controlGeneration, origin, action.kind);
-        await waitActionable(service, ws, tab, op, el, action.kind, documentId, controlGeneration);
-        await service.checkSemanticTarget(ws,tab,action.ref,frameEntry,el,action.kind);
-        if (action.kind === 'doubleClick') clickProbe = await armClickProbe(el, 2);
-        beforeDispatch(service, ws, tab, op, documentId, controlGeneration);
-        if (action.kind === 'doubleClick') {
-          await agentDispatch(service, tab, () => el.dblclick({timeout:5000}));
-        }
-        else if (action.kind === 'hover') await agentDispatch(service, tab, () => el.hover({timeout:5000}));
-        else if (action.kind === 'press') await agentDispatch(service, tab, () => el.press(action.key, {timeout:5000}));
-        else if (action.kind === 'scroll') {
-          await el.scrollIntoViewIfNeeded({timeout:5000});
-          await agentDispatch(service, tab, () => tab.page.mouse.wheel(action.deltaX ?? 0, action.deltaY));
-        } else await agentDispatch(service, tab, () => el.dragTo(destination, {timeout:5000}));
-      } else {
-        service.notifyTarget(ws, tab, el, documentId, controlGeneration, origin, action.kind);
-        await waitActionable(service, ws, tab, op, el, action.kind, documentId, controlGeneration);
-        await service.checkSemanticTarget(ws,tab,action.ref,frameEntry,el,action.kind);
-        beforeDispatch(service, ws, tab, op, documentId, controlGeneration);
-        if (action.kind === 'select') await agentDispatch(service, tab, () => el.selectOption({ value }, {timeout:5000}));
-        else {
-          await agentDispatch(service, tab, () => el.fill(value, {timeout:5000}));
-          receipt.fillOutcome = await fillOutcome(el, value, action.kind === 'fillCredential');
-        }
-      }
-    } catch (error) {
-      if (!op.dispatched) {
-        if (error.code === 'target_obscured' && tab.documentId === documentId && ws.generation === controlGeneration) {
-          const obstruction = await el.evaluate(inspectObstruction).catch(() => null);
-          if (obstruction) tab.actionObstruction = {operationId:receipt.operationId, documentId, controlGeneration,
-            origin, obstruction:{...obstruction,inputGuard:ws.inputGuardMode || 'unavailable'}};
-        }
-        throw error;
-      }
-      if (clickProbe && !tab.dialog && await consumeClickProbe(el, clickProbe, action.kind === 'doubleClick' ? 2 : 1)) {
-        receipt.completedSteps++;
-        op.dispatched = false;
-        service.store.save(ws.owner, ws.id, op.digest, receipt);
-        service.notify(ws);
-        continue;
-      }
-      // A later observation may replace the latest receipt while the user
-      // still needs this tab to determine whether the site received a write.
-      tab.needsSubmissionReview = true;
-      receipt.state = 'outcome_unknown';
-      receipt.phase = 'outcome_unknown';
-      receipt.error = 'inspect_before_retry';
-      return;
-    }
-    receipt.completedSteps++;
-    service.invalidateObservation?.(tab);
-    receipt.phase = 'verifying';
-    op.dispatched = false;
-    service.store.save(ws.owner, ws.id, op.digest, receipt);
-    service.notify(ws);
+    // Every semantic action must resolve through the native ref registry. A
+    // missing ref means the observation is stale or the capability was not
+    // exposed, so retrying through a second automation runtime is forbidden.
+    fail('native_action_required');
   }
   if (observeAfter) {
     receipt.phase = 'verifying';
+    const cursorInvalidated = Boolean(observationOptions?.cursor && before?.documentId !== tab.documentId);
     try {
       service.requireControl(ws, controlGeneration);
-      const after = await service.observe(ws, tab, observationOptions);
-      const comparable = before?.controlGeneration === controlGeneration && before.documentId === after.documentId;
-      const payload = observeAfter === 'delta' && comparable ? {delta:observationDelta(before,after)} : {observation:after};
+      let after;
+      let scopeChanged = cursorInvalidated;
+      try {
+        after = await service.observe(ws, tab, cursorInvalidated ? undefined : observationOptions);
+      } catch (error) {
+        if (error?.code === 'stale_cursor' && observationOptions?.cursor) {
+          // A requested cursor can expire or become invalid after a document or
+          // frame update during the action. Fall back to a fresh observation
+          // and mark the receipt so callers know the original scope changed.
+          scopeChanged = true;
+          after = await service.observe(ws, tab, undefined);
+        } else {
+          throw error;
+        }
+      }
+      const comparable = !scopeChanged && before?.controlGeneration === controlGeneration && before.documentId === after.documentId;
+      if (!comparable) scopeChanged = true;
+      const afterDelta = comparable ? observationDelta(before, after) : null;
+      const afterOutcome = outcomeAfter(before, after);
+      const scopeStatus = scopeChanged ? 'scope_changed' : undefined;
+      const payload = {
+        outcome: { after: afterOutcome },
+        ...(scopeStatus && { scopeStatus, scopeChanged: true }),
+        ...(observeAfter === 'delta' && comparable ? {delta:afterDelta} : {observation:after}),
+      };
+      receipt.outcome = payload.outcome;
+      if (scopeStatus) {
+        receipt.scopeStatus = scopeStatus;
+        receipt.scopeChanged = true;
+      }
       tab.actionObservation = { operationId: receipt.operationId, generation: controlGeneration,
         documentId: after.documentId, payload };
-    } catch { /* Committed actions keep their receipt when the page changes during the optional read. */ }
+    } catch (error) {
+      // Committed actions keep their receipt when the page changes during the optional read.
+      if (['stale_document', 'stale_observation', 'stale_cursor', 'origin_denied'].includes(error?.code)) {
+        receipt.scopeStatus = 'scope_changed';
+        receipt.scopeChanged = true;
+      }
+    }
   }
   if (finalize) {
     receipt.state = 'completed';

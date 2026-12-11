@@ -11,6 +11,12 @@ export async function offerTab(service, ws, {targetId, origin, accountAlias, res
       (accountAlias !== undefined && (typeof accountAlias !== 'string' || accountAlias.length > 48))) fail('invalid_params');
   const context = service.sharedContext;
   for (const candidate of context.pages()) {
+    // Native CDP targetInfo can lag the extension's debugger target by one
+    // event turn immediately after a user navigation. Refresh the target
+    // identity before rejecting a valid selected tab as changed.
+    if (URL.parse(candidate.url())?.origin !== origin) {
+      await candidate.refreshInfo?.().catch(() => {});
+    }
     if (URL.parse(candidate.url())?.origin !== origin) continue;
     const session = await context.newCDPSession(candidate).catch(() => null);
     if (!session) continue;
@@ -58,6 +64,11 @@ export async function adoptTab(service, ws, params) {
   const tab = service.register(ws, offer.page, offer.restoredPageId);
   tab.targetId = offer.targetId;
   tab.createdByAgent = false;
+  await service.attachConsole(ws, tab);
+  // Adopted ordinary tabs use the same native CDP download path as pages
+  // opened by the agent. This keeps cross-origin attachment diagnostics and
+  // staged-file cleanup visible after a user handoff.
+  await service.installNativeDownloadTracker?.(ws, tab);
   // Bind before yielding so a concurrent redemption cannot claim this page.
   return service.enqueue(ws, async () => {
     await service.setInputGuard?.(ws, tab, true);

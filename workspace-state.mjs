@@ -18,14 +18,15 @@ export function webOrigin(value) {
 }
 
 export function allowedPageOrigin(ws, tab) {
-  const url = URL.parse(tab.page.url());
+  const url = URL.parse(tab.nativePage?.targetInfo?.url || tab.page.nativePage?.targetInfo?.url || tab.page.url() || tab.lastOrigin);
   if (url && ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password &&
       ws.origins.has(url.origin)) return url.origin;
   return null;
 }
 
 export function requirePageOrigin(ws, tab) {
-  return allowedPageOrigin(ws, tab) || fail('origin_denied');
+  const allowed = allowedPageOrigin(ws, tab);
+  return allowed || fail('origin_denied');
 }
 
 export function publicError(error) {
@@ -45,18 +46,22 @@ export function redact(ws, text) {
 }
 
 export function clearFrameRefs(tab) {
-  for(const entry of tab.frameRefs.values()) void entry.handle.dispose().catch(()=>{});
-  tab.frameRefs.clear();
+  tab.nativeFrameRefs?.clear();
+  tab.nativeFrameRefOrigins?.clear();
+  tab.nativeFramePages?.clear();
+  tab.nativeFrameDocumentGenerations?.clear();
+  tab.nativeFrameRefActors?.clear();
+  tab.lastFrameObservation = undefined;
 }
 
 export function clearRefs(tab) {
   clearFrameRefs(tab);
-  tab.cursors.clear();
-  for (const handle of tab.refs.values()) void handle.dispose().catch(() => {});
-  tab.refs.clear();
+  tab.cursors?.clear();
   tab.strictLocator=undefined;
-  void tab.observedNodes?.dispose().catch(() => {});
-  tab.observedNodes = undefined;
+  tab.nativeRefs?.clear();
+  tab.nativeElements?.clear();
+  tab.nativeRefActors?.clear();
+  tab.nativePage = undefined;
 }
 
 function operationView(job) {

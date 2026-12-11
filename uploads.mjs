@@ -37,27 +37,3 @@ export class UploadGrants {
     return entry;
   }
 }
-
-export async function chooseGrantedFile(ws,tab,el,id,beforeDispatch,dispatch,check) {
-  ws.uploads.get(ws,tab,id);
-  // Register the chooser before dispatch. Many pages create a detached input during click.
-  let receive, timer;
-  const chosen=new Promise((resolve,reject)=>{
-    receive=resolve;
-    timer=setTimeout(()=>reject(Object.assign(new Error('file_chooser_timeout'),{code:'file_chooser_timeout'})),5000);
-    tab.page.once('filechooser',receive);
-  });
-  try {
-    beforeDispatch();
-    const [chooser]=await Promise.all([chosen,dispatch(() => el.click({timeout:5000}))]);
-    const frame=await chooser.element().ownerFrame();
-    if (frame!==tab.page.mainFrame()) fail('file_origin_mismatch');
-    (check || (() => {}))();
-    const {payload}=ws.uploads.get(ws,tab,id);
-    ws.uploads.remove(id);
-    await dispatch(() => chooser.setFiles(payload,{timeout:5000}));
-  } finally {
-    clearTimeout(timer);
-    tab.page.off('filechooser',receive);
-  }
-}

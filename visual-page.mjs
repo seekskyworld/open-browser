@@ -1,9 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { PNG } from 'pngjs';
+import { setTimeout as delay } from 'node:timers/promises';
 
 const maxPixels = 2_400_000;
 const frameLifetime = 8000;
 export const visualActions = Object.freeze(['click','hover','drag','scroll','key','tap','text']);
+const maxKeyHoldMs = 5000;
 const fail = code => { throw Object.assign(new Error(code), {code}); };
 const hash = value => createHash('sha256').update(value).digest('hex');
 const finite = Number.isFinite;
@@ -90,9 +92,13 @@ async function capturePixels(session,clip,v) {
   const raw=Buffer.from(data,'base64');
   if(raw.length<24 || raw.readUInt32BE(16)*raw.readUInt32BE(20)>16_000_000) fail('visual_frame_too_large');
   const source=PNG.sync.read(raw);
-  // Metrics are rounded down to whole CSS pixels. Permit the browser's
-  // fractional last pixel but reject geometry that does not match this frame.
-  if(Math.abs(source.width-width)>Math.ceil(ratio) || Math.abs(source.height-height)>Math.ceil(ratio))
+  // Metrics are rounded down to whole CSS pixels. Headless Chromium can keep
+  // a classic scrollbar gutter in the compositor surface while excluding it
+  // from cssVisualViewport.clientWidth. Permit that bounded gutter, plus a
+  // fractional last pixel, while continuing to reject changed frame height
+  // or an arbitrary surface mismatch.
+  const widthAllowance = Math.max(Math.ceil(ratio), 32 * Math.ceil(ratio));
+  if(Math.abs(source.width-width)>widthAllowance || Math.abs(source.height-height)>Math.ceil(ratio))
     fail('visual_geometry_changed');
   const image=new PNG({width:clip.width,height:clip.height});
   const input=new Uint32Array(source.data.buffer,source.data.byteOffset,source.data.length/4);
@@ -151,18 +157,26 @@ async function maskedCapture(session,contextId,clip,initial) {
 }
 
 export function validateVisualAction(action) {
-  const types={click:[],hover:[],tap:[],drag:['toX','toY'],scroll:['deltaX','deltaY'],key:['keys'],text:['text']};
+  const types={click:[],hover:[],tap:[],drag:['toX','toY'],scroll:['deltaX','deltaY'],key:['keys','holdMs'],text:['text']};
   if(!action || !Object.hasOwn(types,action.type) || !finite(action.x) || !finite(action.y) ||
       Object.keys(action).some(k=>!['type','x','y',...types[action.type]].includes(k))) fail('invalid_visual_action');
   if(action.type==='drag' && ![action.toX,action.toY].every(finite)) fail('invalid_visual_action');
   if(action.type==='scroll' && ![action.deltaX,action.deltaY].every(v=>finite(v)&&Math.abs(v)<=1600)) fail('invalid_visual_action');
-  if(action.type==='key' && (!Array.isArray(action.keys) || !action.keys.length || action.keys.length>3 ||
-      !action.keys.every((k,i)=>typeof k==='string' && (i<action.keys.length-1 ? /^(Control|Shift|Alt|Meta)$/.test(k) :
-      /^(Tab|Enter|Escape|Space|Backspace|Delete|ArrowLeft|ArrowRight|ArrowUp|ArrowDown|Home|End|[a-z0-9])$/.test(k))))) fail('invalid_visual_action');
+  if (action.type === 'key') {
+    const validKeys = Array.isArray(action.keys) && action.keys.length > 0 && action.keys.length <= 3 &&
+      action.keys.every((key, index) => typeof key === 'string' &&
+        (index < action.keys.length - 1 ? /^(Control|Shift|Alt|Meta)$/.test(key) :
+          /^(Tab|Enter|Escape|Space|Backspace|Delete|ArrowLeft|ArrowRight|ArrowUp|ArrowDown|Home|End|[a-z0-9])$/.test(key)));
+    if (!validKeys) fail('invalid_visual_action');
+  }
+  if(action.type==='key' && action.holdMs !== undefined &&
+      (!Number.isSafeInteger(action.holdMs) || action.holdMs < 1 || action.holdMs > maxKeyHoldMs))
+    fail('invalid_visual_action');
   if(action.type==='text' && (typeof action.text!=='string'||!action.text.length||action.text.length>2048)) fail('invalid_visual_action');
 }
 
 export class VisualPages {
+  constructor(nativeAdapter) { this.nativeAdapter = nativeAdapter; }
   permissions = new WeakMap();
   frames = new WeakMap();
   active = 0;
@@ -196,7 +210,11 @@ export class VisualPages {
     const url=URL.parse(tab.page.url());
     if(!url || !['http:','https:'].includes(url.protocol)||url.username||url.password||!ws.origins.has(url.origin)) fail('origin_denied');
     const grant=this.permissions.get(ws)?.get(JSON.stringify([actor,url.origin]));
-    if(!grant) fail('pixel_permission_required');
+    if(!grant) {
+      const error = Object.assign(new Error('pixel_permission_required'), {code:'pixel_permission_required'});
+      error.nextAction = actor === ws.owner ? 'extension_pixel_permission' : 'admin.setPixelPermission';
+      throw error;
+    }
     return {origin:url.origin,grant,documentId:tab.documentId,controlGeneration:ws.generation};
   }
 
@@ -206,16 +224,26 @@ export class VisualPages {
     if(tab.visualBusy || this.active>=3 || Date.now()-(tab.visualCaptureAt||0)<150) fail('frame_busy');
     tab.visualCaptureAt=Date.now(); tab.visualBusy=true; this.active++;
     let session;
+    let visualHandle;
     try {
-      session=await tab.page.context().newCDPSession(tab.page);
+      visualHandle = this.nativeAdapter?.visualHandle ? await this.nativeAdapter.visualHandle(tab) : null;
+      session = visualHandle?.session || await tab.page.context().newCDPSession(tab.page);
       const contextId=await isolatedContext(session);
       const initial=await measure(session,contextId);
       const v=initial.viewport;
       if (params.liveCanvas && initial.canvases.length !== 1) fail('visual_canvas_ambiguous');
       let region=params.region;
       if(params.ref!==undefined) {
-        const handle=tab.refs.get(params.ref);
-        const bounds=await handle?.boundingBox();
+        let bounds;
+        if (tab.nativeRefs?.has(params.ref)) {
+          const backendNodeId = Number(tab.nativeRefs.get(params.ref));
+          const model = await session.send('DOM.getBoxModel', {backendNodeId}).catch(() => null);
+          const quad = model?.model?.content || model?.model?.border;
+          if (Array.isArray(quad) && quad.length >= 8) {
+            const xs=[quad[0],quad[2],quad[4],quad[6]], ys=[quad[1],quad[3],quad[5],quad[7]];
+            bounds={x:Math.min(...xs),y:Math.min(...ys),width:Math.max(...xs)-Math.min(...xs),height:Math.max(...ys)-Math.min(...ys)};
+          }
+        }
         if(!bounds) fail('stale_ref');
         region={x:Math.floor(bounds.x-v.offsetX),y:Math.floor(bounds.y-v.offsetY),width:Math.ceil(bounds.width),height:Math.ceil(bounds.height)};
       }
@@ -224,7 +252,7 @@ export class VisualPages {
       const final=await measure(session,contextId);
       const current=this.authority(ws,tab,actor,mode);
       if(JSON.stringify(auth)!==JSON.stringify(current)||initial.signature!==final.signature) fail('stale_visual_frame');
-      await session.detach();session=null;
+      await (visualHandle?.detach?.() || session.detach());session=null;visualHandle=null;
       if(JSON.stringify(auth)!==JSON.stringify(this.authority(ws,tab,actor,mode))) fail('stale_visual_frame');
       ws.lastVisualCapture={pageId:tab.id,principalId:actor,origin:auth.origin,clip,at:Date.now()};
       const frameId=randomUUID();
@@ -234,7 +262,7 @@ export class VisualPages {
       return {workspaceId:ws.id,pageId:tab.id,frameId,documentId:auth.documentId,controlGeneration:auth.controlGeneration,
         origin:auth.origin,mimeType:'image/png',data:pixels.toString('base64'),clip,viewport:{width:v.width,height:v.height},
         pixelWidth:clip.width,pixelHeight:clip.height,scale:v.scale,zoom:v.zoom,deviceScaleFactor:v.deviceScaleFactor};
-    } finally { if(session) await session.detach().catch(()=>{}); tab.visualBusy=false; this.active--; }
+    } finally { if(session) await (visualHandle?.detach?.() || session.detach()).catch(()=>{}); tab.visualBusy=false; this.active--; }
   }
 
   async input(ws,tab,actor,params,mode,dispatch=()=>{}) {
@@ -252,11 +280,14 @@ export class VisualPages {
     tab.visualBusy=true;this.active++;
     this.frames.delete(tab);
     let session;
+    let visualHandle;
     const {page}=tab, action=params.action;
     const held=[];
     let button=false,touch=false;
     try {
-      session=await page.context().newCDPSession(page);
+      visualHandle = this.nativeAdapter?.visualHandle ? await this.nativeAdapter.visualHandle(tab) : null;
+      session = visualHandle?.session || await page.context().newCDPSession(page);
+      const inputPage = page.nativePage || visualHandle?.page || page;
       const executionContextId=await isolatedContext(session);
       const layout=await measure(session,executionContextId);
       if(layout.signature!==frame.signature) fail('stale_visual_frame');
@@ -289,27 +320,32 @@ export class VisualPages {
         await session.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[{x:action.x,y:action.y}]});
         touch=true;check();await session.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});touch=false;
       } else if(action.type==='key') {
-        for(const key of action.keys){check();await page.keyboard.down(key);held.push(key);}
-      } else if(action.type==='text') await page.keyboard.insertText(action.text);
+        for(const key of action.keys){check();await inputPage.keyboard.down(key);held.push(key);}
+        if (action.holdMs) {
+          await delay(action.holdMs, undefined, {signal: ws.control?.signal}).catch(() => {});
+          check();
+        }
+      } else if(action.type==='text') await inputPage.keyboard.insertText(action.text);
       else {
-        await page.mouse.move(action.x,action.y);
+        await inputPage.mouse.move(action.x,action.y);
         await point(action.x,action.y);
-        if(action.type==='scroll') await page.mouse.wheel(action.deltaX,action.deltaY);
+        if(action.type==='scroll') await inputPage.mouse.wheel(action.deltaX,action.deltaY);
         if(['click','drag'].includes(action.type)) {
-          await page.mouse.down();button=true;
+          await inputPage.mouse.down();button=true;
           if(action.type==='drag') for(let i=1;i<=12;i++) {
             const x=action.x+(action.toX-action.x)*i/12,y=action.y+(action.toY-action.y)*i/12;
-            await point(x,y);await page.mouse.move(x,y);
+            await point(x,y);await inputPage.mouse.move(x,y);
           }
-          check();await page.mouse.up();button=false;
+          check();await inputPage.mouse.up();button=false;
         }
       }
       return {accepted:true};
     } finally {
-      for(const key of held.reverse()) await page.keyboard.up(key).catch(()=>{});
-      if(button){await page.mouse.move(-1,-1).catch(()=>{});await page.mouse.up().catch(()=>{});}
+      const inputPage = page.nativePage || visualHandle?.page || page;
+      for(const key of held.reverse()) await inputPage.keyboard.up(key).catch(()=>{});
+      if(button){await inputPage.mouse.move(-1,-1).catch(()=>{});await inputPage.mouse.up().catch(()=>{});}
       if(touch) await session.send('Input.dispatchTouchEvent',{type:'touchCancel',touchPoints:[]}).catch(()=>{});
-      if(session) await session.detach().catch(()=>{});
+      if(session) await (visualHandle?.detach?.() || session.detach()).catch(()=>{});
       tab.visualBusy=false;this.active--;
     }
   }

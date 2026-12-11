@@ -1,31 +1,4 @@
-import {randomUUID} from 'node:crypto';
-
 function fail(code) { throw Object.assign(new Error(code), {code}); }
-
-export function attachDialogs(ws, tab, notify) {
-  function receive(dialog) {
-    const origin = URL.parse(tab.page.url())?.origin;
-    const op = [...ws.jobs].find(job => job.pageId === tab.id && job.dispatched);
-    // Playwright's Dialog identifies a page, but not the initiating frame.
-    // Only attribute a message to this origin if every frame shares it.
-    const singleOrigin = tab.page.frames().every(frame => URL.parse(frame.url())?.origin === origin);
-    if (!op || tab.dialog || ws.mode !== 'agent' || !ws.origins.has(origin) || !singleOrigin ||
-        !['alert','confirm','prompt'].includes(dialog.type())) {
-      void dialog.dismiss().catch(() => {});
-      return;
-    }
-    const type = dialog.type();
-    let message = dialog.message();
-    for (const secret of ws.credentials.values()) message = message.replaceAll(secret, '[redacted]');
-    const info = {dialogId:randomUUID(), pageId:tab.id, documentId:tab.documentId, origin,
-      operationId:op.receipt.operationId, type, message:message.slice(0,1024)};
-    tab.dialog = {dialog, info};
-    (op.receipt.dialogIds ??= []).push(info.dialogId);
-    notify();
-  }
-  tab.page.on('dialog',receive);
-  return () => {tab.page.off('dialog',receive); discardDialog(tab);};
-}
 
 export function discardDialog(tab) {
   const pending = tab.dialog;

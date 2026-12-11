@@ -18,18 +18,32 @@ export function inspectDocument(options = {}) {
     const r=el.getBoundingClientRect();
     return r.right>region.x && r.left<region.x+region.width && r.bottom>region.y && r.top<region.y+region.height;
   }
+  const protectedText='script,style,noscript,input,textarea,select,[contenteditable]';
   function* walk(root,mask) {
-    const stack=[document.createTreeWalker(root,mask | NodeFilter.SHOW_ELEMENT)];
+    const skip = mask === NodeFilter.SHOW_TEXT ? excluded + ',' + protectedText : excluded;
+    const filter = node => node.nodeType === Node.ELEMENT_NODE && node.matches(skip)
+      ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
+    const walker = root => document.createTreeWalker(root, mask | NodeFilter.SHOW_ELEMENT, filter);
+    const stack=[walker(root)];
     while(stack.length) {
-      const node=stack.at(-1).nextNode();
+      const current = stack.at(-1);
+      const node=current.nextNode();
       if(!node) {stack.pop();continue;}
-      if(node.shadowRoot) stack.push(document.createTreeWalker(node.shadowRoot,mask | NodeFilter.SHOW_ELEMENT));
+      // Plain native choices are read through select.options. Rich choices
+      // can contain independent controls or shadow hosts and need the full walk.
+      if (mask === NodeFilter.SHOW_ELEMENT && node instanceof HTMLSelectElement &&
+          !node.querySelector(':not(option,optgroup),[role],[contenteditable]')) {
+        let last = node;
+        while (last.lastChild) last = last.lastChild;
+        current.currentNode = last;
+      }
+      if(node.shadowRoot) stack.push(walker(node.shadowRoot));
       yield node;
     }
   }
   function textWindow(root,limit,offset=0,scoped=false) {
     let content='',position=0;
-    const protectedText='script,style,noscript,input,textarea,select,[contenteditable]';
+    if (root.nodeType === Node.ELEMENT_NODE && composedMatch(root, protectedText)) return {text:'',more:false};
     for(const node of walk(root,NodeFilter.SHOW_TEXT)) {
       if(node.nodeType!==Node.TEXT_NODE) continue;
       const el=node.parentElement || node.getRootNode().host;
@@ -59,9 +73,15 @@ export function inspectDocument(options = {}) {
     const hit=el.getRootNode().elementFromPoint(r.x+r.width/2,r.y+r.height/2);
     return hit && (el===hit || el.contains(hit));
   }) ?? painted.at(-1);
-  if(options.foregroundTarget) {
+  const target = options.foregroundTarget ?? options.frameOwner;
+  if (target) {
+    if (options.frameOwner) {
+      if (!visible(target)) return false;
+      const sandbox = target.getAttribute('sandbox');
+      if (sandbox !== null && !sandbox.split(/\s+/).includes('allow-same-origin')) return false;
+    }
     if(!front) return true;
-    for(let node=options.foregroundTarget;node;node=node.assignedSlot || node.parentElement || node.getRootNode().host)
+    for(let node=target;node;node=node.assignedSlot || node.parentElement || node.getRootNode().host)
       if(node===front) return true;
     return false;
   }
@@ -130,11 +150,12 @@ export function inspectDocument(options = {}) {
     if (orientation === 'horizontal' || orientation === 'vertical') state.orientation = orientation;
     return state;
   }
-  const selector='[role="checkbox"],[role="radio"],[role="switch"],[role="tab"],[role="option"],[role="menuitem"],[role="menuitemcheckbox"],[role="menuitemradio"],[role="slider"],[role="spinbutton"],[role="treeitem"],[role="gridcell"],[role="searchbox"],[role="combobox"],[role="listbox"],a[href],button,input,textarea,select,label,[role="button"],[role="link"],[contenteditable="true"]';
+  const locator=options.locator;
+  const selector='[role="checkbox"],[role="radio"],[role="switch"],[role="tab"],[role="option"],[role="menuitem"],[role="menuitemcheckbox"],[role="menuitemradio"],[role="slider"],[role="spinbutton"],[role="treeitem"],[role="gridcell"],[role="searchbox"],[role="combobox"],[role="listbox"],a[href],button,input,textarea,select,label,[role="button"],[role="link"],[contenteditable="true"]' +
+    (locator ? ',h1,h2,h3,h4,h5,h6,[role="heading"]' : '');
   const offset=options.elementOffset===undefined?0:options.elementOffset;
   const limit=options.limit??180;
   let seen=0,moreControls=false;
-  const locator=options.locator;
   const candidates=[];
   let matchCount=0;
   function semanticScope(el, wanted) {
@@ -184,10 +205,8 @@ export function inspectDocument(options = {}) {
     if (el.matches('a,[role="link"]')) role = 'link';
     else if (el.matches('button,[role="button"],input[type="submit"],input[type="button"]')) role = 'button';
     else if (el.matches('select')) role = 'combobox';
+    else if (el.matches('h1,h2,h3,h4,h5,h6,[role="heading"]')) role = 'heading';
     else if (['checkbox', 'radio'].includes(type)) role = type;
-    const labels = Array.from(el.labels || []).filter(visible).map(label => visibleText(label, 160)).join(' ');
-    const caption = visibleText(el, 160);
-    const submitText = el.matches('input[type="submit"],input[type="button"]') ? el.value : '';
     let referenced = '';
     for (const id of (el.getAttribute('aria-labelledby') || '').match(/\S+/g) || []) {
       const label = el.getRootNode().getElementById(id);
@@ -196,10 +215,19 @@ export function inspectDocument(options = {}) {
       if (part) referenced += (referenced ? ' ' : '') + part;
       if (referenced.length >= 160) break;
     }
-    const name = referenced || el.getAttribute('aria-label') || labels || caption || submitText
-      || el.getAttribute('placeholder') || el.getAttribute('name') || role;
-    const choices = role === 'combobox' && el.options ? Array.from(el.options).slice(0, 64)
-      .map(option => ({ label: option.label.slice(0, 160), value: option.value.slice(0, 256) })) : undefined;
+    const name = referenced || el.getAttribute('aria-label') ||
+      Array.from(el.labels || []).filter(visible).map(label => visibleText(label, 160)).join(' ') ||
+      visibleText(el, 160) || (el.matches('input[type="submit"],input[type="button"]') && el.value) ||
+      el.getAttribute('placeholder') || el.getAttribute('name') || role;
+    let choices;
+    if (role === 'combobox' && el.options) {
+      choices = [];
+      for (const option of el.options) {
+        if (composedMatch(option, excluded) || option.querySelector(excluded)) continue;
+        choices.push({label:option.label.slice(0,160), value:option.value.slice(0,256)});
+        if (choices.length === 64) break;
+      }
+    }
     add(el,{ role, name: name.trim().slice(0,160), ...stateOf(el), ...(choices && {options:choices}) });
   }
   const textOffset=options.textOffset===undefined?0:options.textOffset;
@@ -218,6 +246,8 @@ export function inspectDocument(options = {}) {
   const match=locator ? {status:matchCount===1?'unique':matchCount?'ambiguous':'missing',count:matchCount,candidates} : undefined;
   const summary={text,details,next,origin:self.origin,textWindowInfo,foreground,...(match && {match})};
   if (options.summaryOnly) return summary;
+  if (options.reuseIfSame) return nodes.length === options.previousNodes.length &&
+    nodes.every((node, i) => node === options.previousNodes[i]) ? summary : null;
   if (!options.previousNodes) return {nodes,summary};
   // Match the DOM objects themselves. Reordering or duplicate labels cannot
   // redirect an old ref to a replacement element.
@@ -231,7 +261,8 @@ export function inspectDocument(options = {}) {
   return { nodes, freshNodes, summary:{...summary,previousIndices} };
 }
 
-// Only delegated readers use this path. Owners retain Playwright element handles for actions.
+// This path is reserved for read-only observers. Actionable owners use the
+// native CDP reference registry maintained by the service.
 export async function readDocumentSummary(tab, origins, options = {}) {
   if (!tab.summarySession) tab.summarySession = await tab.page.context().newCDPSession(tab.page);
   const session = tab.summarySession;
@@ -263,72 +294,40 @@ export async function readDocumentSummary(tab, origins, options = {}) {
   }
 }
 
-export async function frameAllowed(frame,origins) {
-  for(let child=frame; child.parentFrame(); child=child.parentFrame()) {
-    const url=URL.parse(child.url());
-    if(child.isDetached() || !url || !['http:','https:'].includes(url.protocol) ||
-        url.username || url.password || !origins.has(url.origin)) return false;
-    const owner=await child.frameElement();
-    try {
-      if(!await child.parentFrame().evaluate(inspectDocument,{foregroundTarget:owner})) return false;
-      const sandbox=await owner.getAttribute('sandbox');
-      if(sandbox!==null && !sandbox.split(/\s+/).includes('allow-same-origin')) return false;
-      if(!await owner.evaluate(node=>{
-        if(!node.checkVisibility({visibilityProperty:true,opacityProperty:true}) || !node.getClientRects().length) return false;
-        for(let el=node;el;el=el.assignedSlot || el.parentElement || el.getRootNode().host)
-          if(el.matches('[inert],[aria-hidden="true" i],[data-open-browser-private]')) return false;
-        return true;
-      })) return false;
-    } finally { await owner.dispose().catch(()=>{}); }
-  }
-  return true;
-}
-
-export async function observeFrames(page, origins, redact, padding=0) {
-  const frames = [];
-  let remaining = 8000;
-  // Direct visible child frames only. A blank or opaque sandbox has no
-  // explicit HTTP(S) origin. No cross-frame action handles leave this helper.
-  const candidates = page.mainFrame().childFrames().slice(0, 16)
-    .filter(frame => origins.has(URL.parse(frame.url())?.origin));
-  const allowed = (await Promise.all(candidates.map(async frame => {
-    try { return await frameAllowed(frame, origins) ? frame : null; }
-    catch (error) {
-      if (!frame.isDetached() && !/context was destroyed|navigat/i.test(error.message)) throw error;
-      return null;
-    }
-  }))).filter(Boolean);
-  for (const frame of allowed) {
-    if (!remaining) break;
-    try {
-      const data=await frame.evaluate(inspectDocument,{textOnly:true,origins:[...origins],textLimit:remaining,padding});
-      if (data && origins.has(data.origin) && URL.parse(frame.url())?.origin === data.origin) {
-        const text = redact(data.text,data.textWindowInfo);
-        frames.push({ origin: data.origin, text });
-        remaining -= data.text.length;
-      }
-    } catch (error) {
-      if (!frame.isDetached() && !/context was destroyed|navigat/i.test(error.message)) throw error;
-    }
-  }
-  return frames;
-}
+const observationStateKeys = ['checked', 'pressed', 'expanded', 'selected', 'valueNow', 'valueMin', 'valueMax',
+  'level', 'positionInSet', 'setSize', 'orientation'];
 
 export function observationDelta(before, after) {
-  const stateKeys = ['checked', 'pressed', 'expanded', 'selected', 'valueNow', 'valueMin', 'valueMax',
-    'level', 'positionInSet', 'setSize', 'orientation'];
-  const removed = before.elements.map(({role, name}) => ({role, name}));
+  // Match duplicate role/name pairs with a multiset. The previous splice plus
+  // findIndex implementation was quadratic for large pages and made delta
+  // generation dominate otherwise small post-action receipts.
+  const matches = new Map();
+  const matched = new Set();
+  for (const [index, {role, name}] of before.elements.entries()) {
+    const byName = matches.get(role) || new Map();
+    const entry = byName.get(name) || {indices: [], next: 0};
+    entry.indices.push(index);
+    byName.set(name, entry);
+    matches.set(role, byName);
+  }
   const added = [];
   for (const {role, name} of after.elements) {
-    const index = removed.findIndex(item => item.role === role && item.name === name);
-    if (index < 0) added.push({role, name});
-    else removed.splice(index, 1);
+    const entry = matches.get(role)?.get(name);
+    if (!entry || entry.next >= entry.indices.length) added.push({role, name});
+    else matched.add(entry.indices[entry.next++]);
+  }
+  const removed = [];
+  for (const [index, {role, name}] of before.elements.entries()) {
+    // The matched indices are consumed in first-occurrence order. Marking
+    // them with a set keeps the final removal pass linear and preserves the
+    // old splice/findIndex ordering for duplicate labels.
+    if (!matched.has(index)) removed.push({role, name});
   }
   const textChanged = before.text !== after.text;
   const oldByRef = new Map(before.elements.map(item => [item.ref, item]));
   const changed = after.elements.filter(item => {
     const old = oldByRef.get(item.ref);
-    return old && stateKeys.some(key => item[key] !== old[key]);
+    return old && observationStateKeys.some(key => item[key] !== old[key]);
   });
   return { ...(changed.length && {changed}), textChanged, ...(textChanged && { text: after.text }), added, removed };
 }

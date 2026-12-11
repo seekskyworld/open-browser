@@ -14,6 +14,9 @@ test('scoped pixels and one-shot spatial input use a real masked canvas fixture'
       <canvas width=100 height=100 tabindex=0></canvas><input type=password value="secret-password"><iframe srcdoc="<body style='background:red'>secret</body>"></iframe><div class=secret data-open-browser-private>private</div>
       <script>const c=document.querySelector('canvas'); const draw=c.getContext('2d');draw.fillStyle='#12ab34';draw.fillRect(0,0,100,100);window.log=[];
       for(const type of ['click','pointerdown','pointerup','pointermove','keydown','touchstart','touchend','wheel']) c.addEventListener(type,e=>window.log.push([type,e.offsetX,e.offsetY,e.key]));
+      window.keyTimes=[];
+      c.addEventListener('keydown',e=>window.keyTimes.push(['down',performance.now(),e.key]));
+      c.addEventListener('keyup',e=>window.keyTimes.push(['up',performance.now(),e.key]));
       </script>`);
   });
   site.listen(0,'127.0.0.1');await once(site,'listening');
@@ -51,12 +54,16 @@ test('scoped pixels and one-shot spatial input use a real masked canvas fixture'
   assert.equal((await run(stale,action)).error,'stale_visual_frame');
   await tab.page.evaluate(()=>scrollTo(0,0));
   for(const candidate of [{type:'hover',x:12,y:13},{type:'drag',x:10,y:20,toX:50,toY:80},
-    {type:'key',x:20,y:20,keys:['Shift','a']},{type:'tap',x:30,y:24},{type:'scroll',x:25,y:30,deltaX:0,deltaY:12}]) {
+    {type:'key',x:20,y:20,keys:['Shift','a'],holdMs:20},{type:'tap',x:30,y:24},{type:'scroll',x:25,y:30,deltaX:0,deltaY:12}]) {
     const result=await run(await capture(),candidate);assert.equal(result.state,'completed',JSON.stringify(result));
   }
   const log=await tab.page.evaluate(()=>window.log);
   assert.ok(log.some(e=>e[0]==='pointerup'&&e[1]===50&&e[2]===80));
   assert.ok(log.some(e=>e[0]==='keydown'&&e[3]==='Shift'));
+  const keyTimes=await tab.page.evaluate(()=>window.keyTimes);
+  const keyDown=keyTimes.find(entry=>entry[0]==='down'&&entry[2]==='a');
+  const keyUp=keyTimes.find(entry=>entry[0]==='up'&&entry[2]==='a');
+  assert.ok(keyDown&&keyUp&&keyUp[1]-keyDown[1]>=10,JSON.stringify(keyTimes));
   assert.ok(log.some(e=>e[0]==='touchstart'));
   await tab.page.waitForFunction(()=>scrollY>0);
   await tab.page.evaluate(()=>scrollTo(0,0));
@@ -198,4 +205,28 @@ test('desktop zoom and pinch keep decoded canvas pixels, redaction, scroll and i
     const receipt=await call('getOperation',p); assert.equal(receipt.state,'completed',JSON.stringify({zoom,scale,receipt,v}));
     assert.deepEqual(await page.evaluate(n=>events.slice(n),before),[[25,25]],`input ${zoom} ${scale}`);
   }
+});
+
+test('spatial key contract keeps holdMs optional and authority distinguishes owner vs delegate nextAction', async () => {
+  const { checkAgentRequest } = await import('./contract-validation.mjs');
+  const { VisualPages } = await import('./visual-page.mjs');
+  const base = {workspaceId:'ws-1', pageId:'pg-1', documentId:'doc-1', controlGeneration:'gen-1', operationId:'op-1'};
+  assert.doesNotThrow(() => checkAgentRequest('act', {
+    ...base, actions:[{kind:'spatial', frameId:'frame-1', action:{type:'key', x:10, y:10, keys:['a']}}],
+  }));
+  assert.doesNotThrow(() => checkAgentRequest('act', {
+    ...base, actions:[{kind:'spatial', frameId:'frame-1', action:{type:'key', x:10, y:10, keys:['Shift','a'], holdMs:150}}],
+  }));
+  assert.throws(() => checkAgentRequest('act', {
+    ...base, actions:[{kind:'spatial', frameId:'frame-1', action:{type:'key', x:10, y:10, keys:['a'], holdMs:6000}}],
+  }), {code:'invalid_params'});
+
+  const visual = new VisualPages();
+  const page = {url: () => 'https://example.test/', isClosed: () => false};
+  const tab = {id:'pg-1', documentId:'doc-1', page};
+  const ws = {owner:'owner-1', mode:'agent', finishing:false, generation:'gen-1', origins:new Set(['https://example.test']), pages:new Map([['pg-1', tab]])};
+  assert.throws(() => visual.authority(ws, tab, 'owner-1', 'agent'), err =>
+    err.code === 'pixel_permission_required' && err.nextAction === 'extension_pixel_permission');
+  assert.throws(() => visual.authority(ws, tab, 'delegate-1', 'agent'), err =>
+    err.code === 'pixel_permission_required' && err.nextAction === 'admin.setPixelPermission');
 });

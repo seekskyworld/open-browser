@@ -5,12 +5,61 @@ import { chmodSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 
 const retentionMs = 7 * 24 * 3600_000;
+const navigationStates = new Set(['not_committed', 'document_committed', 'same_document']);
+const fillOutcomes = new Set(['exact', 'equivalent', 'transformed', 'appended', 'unchanged']);
+
+const outcomeStateKeys = ['checked', 'pressed', 'expanded', 'selected', 'valueNow', 'valueMin', 'valueMax',
+  'level', 'positionInSet', 'setSize', 'orientation'];
+const boundedText = value => typeof value === 'string' ? value.slice(0, 512) : undefined;
+function outcomeElement(value) {
+  if (!value || typeof value !== 'object') return null;
+  const result = {};
+  for (const key of ['ref', 'role', 'name']) {
+    const text = boundedText(value[key]);
+    if (text !== undefined) result[key] = text;
+  }
+  for (const key of outcomeStateKeys) if (value[key] !== undefined &&
+      (typeof value[key] === 'boolean' || value[key] === 'string' || Number.isFinite(value[key]))) result[key] = value[key];
+  return Object.keys(result).length ? result : null;
+}
+
+export function durableOutcome(outcome) {
+  const after = outcome?.after;
+  if (!after || typeof after !== 'object') return undefined;
+  const result = {
+    after: {
+      ...(boundedText(after.documentId) && {documentId: boundedText(after.documentId)}),
+      ...(boundedText(after.verifiedAt) && {verifiedAt: boundedText(after.verifiedAt)}),
+      ...(typeof after.textChanged === 'boolean' && {textChanged: after.textChanged}),
+      ...(boundedText(after.text) && {text: boundedText(after.text)}),
+      ...(Array.isArray(after.changed) && {changed: after.changed.map(outcomeElement).filter(Boolean).slice(0, 64)}),
+      ...(Array.isArray(after.added) && {added: after.added.map(outcomeElement).filter(Boolean).slice(0, 64)}),
+      ...(Array.isArray(after.removed) && {removed: after.removed.map(outcomeElement).filter(Boolean).slice(0, 64)}),
+    },
+  };
+  if (JSON.stringify(result).length <= 16_384) return result;
+  result.after.text = boundedText(result.after.text)?.slice(0, 128);
+  result.after.changed = result.after.changed?.slice(0, 16);
+  result.after.added = result.after.added?.slice(0, 16);
+  result.after.removed = result.after.removed?.slice(0, 16);
+  while (JSON.stringify(result).length > 16_384) {
+    const list = [result.after.changed, result.after.added, result.after.removed]
+      .filter(items => items?.length).sort((a, b) => b.length - a.length)[0];
+    if (!list) break;
+    list.pop();
+  }
+  return result;
+}
 
 export function durableReceipt(receipt) {
-  const {operationId, pageId, state, phase, totalSteps, stepKind, completedSteps, error, keptPageIds, closedPageIds, fillOutcome} = receipt;
+  const {operationId, pageId, state, phase, totalSteps, stepKind, completedSteps, error, keptPageIds, closedPageIds, fillOutcome, scopeStatus, scopeChanged} = receipt;
+  const outcome = durableOutcome(receipt.outcome);
   return { operationId, ...(pageId && {pageId}), state, ...(phase && {phase}), ...(totalSteps !== undefined && {totalSteps}),
     ...(stepKind && {stepKind}), completedSteps, ...(error && {error}),
     ...(fillOutcome && {fillOutcome}),
+    ...(scopeStatus === 'scope_changed' && {scopeStatus, scopeChanged: true}),
+    ...(!scopeStatus && scopeChanged === true && {scopeStatus: 'scope_changed', scopeChanged: true}),
+    ...(outcome && {outcome}),
     ...(receipt.navigation && {navigation:receipt.navigation}),
     ...(keptPageIds && {keptPageIds: [...keptPageIds]}), ...(closedPageIds && {closedPageIds: [...closedPageIds]}) };
 }
@@ -89,6 +138,15 @@ export class ReceiptStore {
     return {records:rows.slice(0,limit), nextObjectCursor:rows.length > limit ? rows[limit-1].rowid : null};
   }
 
+  outputIds(owner, workspace, outputId) {
+    const sql = "SELECT id FROM recovery_objects WHERE owner=? AND workspace=? AND kind='output' AND expires>?";
+    const params = [owner, workspace, Date.now()];
+    const rows = outputId === undefined
+      ? this.db.prepare(sql).all(...params)
+      : this.db.prepare(sql + ' AND id=?').all(...params, outputId);
+    return new Set(rows.map(row => row.id));
+  }
+
   get(owner, workspace, id) {
     if (typeof workspace !== 'string' || typeof id !== 'string') return null;
     const row = this.read.get(owner, workspace, id, Date.now());
@@ -103,6 +161,87 @@ export class ReceiptStore {
       .all(owner, workspace, after, Date.now(), limit + 1);
     return { operations: rows.slice(0, limit).map(row => JSON.parse(row.data)),
       nextCursor: rows.length > limit ? rows[limit - 1].rowid : null };
+  }
+
+  // Export only the durable, already-redacted operation fields. The journal
+  // stores additional outcome data for local recovery, which must not become
+  // part of a portable history file because it can contain page text.
+  exportHistory(owner, workspace, {
+    operationsAfter = 0, eventsAfter = 0, limit = 100, maxItems = 1000,
+  } = {}) {
+    if (typeof workspace !== 'string' ||
+        !Number.isSafeInteger(operationsAfter) || operationsAfter < 0 ||
+        !Number.isSafeInteger(eventsAfter) || eventsAfter < 0 ||
+        !Number.isInteger(limit) || limit < 1 || limit > 100 ||
+        !Number.isInteger(maxItems) || maxItems < 1 || maxItems > 1000)
+      throw Object.assign(new Error('invalid_params'), {code:'invalid_params'});
+
+    const operations = [];
+    let operationCursor = operationsAfter;
+    let operationsDone = false;
+    while (!operationsDone && operations.length < maxItems) {
+      const page = this.list(owner, workspace, operationCursor,
+        Math.min(limit, maxItems - operations.length));
+      for (const receipt of page.operations) {
+        const {operationId, pageId, state, phase, totalSteps, stepKind,
+          completedSteps, error, fillOutcome, navigation, keptPageIds,
+          closedPageIds, outcome} = receipt;
+        const safeError = typeof error === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(error) ? error : undefined;
+        const after = outcome?.after;
+        const outcomeSummary = after && typeof after === 'object' ? {
+          ...(typeof after.documentId === 'string' && {documentId: after.documentId.slice(0, 180)}),
+          ...(typeof after.verifiedAt === 'string' && {verifiedAt: after.verifiedAt.slice(0, 64)}),
+          ...(typeof after.textChanged === 'boolean' && {textChanged: after.textChanged}),
+          ...(Array.isArray(after.changed) && {changed: after.changed.slice(0, 64)}),
+          ...(Array.isArray(after.added) && {added: after.added.slice(0, 64)}),
+          ...(Array.isArray(after.removed) && {removed: after.removed.slice(0, 64)}),
+        } : undefined;
+        operations.push({operationId, ...(pageId && {pageId}), state,
+          ...(phase && {phase}), ...(totalSteps !== undefined && {totalSteps}),
+          ...(stepKind && {stepKind}), completedSteps, ...(safeError && {error: safeError}),
+          ...(fillOutcomes.has(fillOutcome) && {fillOutcome}),
+          ...(navigationStates.has(navigation) && {navigation}),
+          ...(outcomeSummary && {outcome: {after: outcomeSummary}}),
+          ...(keptPageIds && {keptPageIds: [...keptPageIds]}),
+          ...(closedPageIds && {closedPageIds: [...closedPageIds]})});
+      }
+      if (page.nextCursor === null || page.operations.length === 0) operationsDone = true;
+      else operationCursor = page.nextCursor;
+    }
+
+    const events = [];
+    let eventCursor = eventsAfter;
+    let eventsDone = false;
+    while (!eventsDone && events.length < maxItems) {
+      const take = Math.min(limit, maxItems - events.length);
+      const rows = this.db.prepare('SELECT sequence,kind,state,operationId,completedSteps,actorId,pixelWidth,pixelHeight,pageId,resourceId FROM events WHERE owner=? AND workspace=? AND sequence>? AND expires>? ORDER BY sequence LIMIT ?')
+        .all(owner, workspace, eventCursor, Date.now(), take + 1);
+      const page = rows.slice(0, take);
+      events.push(...page.map(row => Object.fromEntries(
+        Object.entries(row).filter(([,value]) => value !== null))));
+      const hasMore = rows.length > take;
+      if (!hasMore || page.length === 0) eventsDone = true;
+      else eventCursor = page.at(-1).sequence;
+    }
+    const nextOperationsCursor = operationsDone ? null : operationCursor;
+    const nextEventsCursor = eventsDone ? null : eventCursor;
+    return {operations, events, nextOperationsCursor, nextEventsCursor,
+      truncated: nextOperationsCursor !== null || nextEventsCursor !== null};
+  }
+
+  operationSummary(owner, workspace) {
+    const now = Date.now();
+    const {count} = this.db.prepare('SELECT COUNT(*) AS count FROM receipts WHERE owner=? AND workspace=? AND expires>?')
+      .get(owner, workspace, now);
+    // An existing operation can finish after a later-created one within the
+    // same millisecond. Every save appends an ordered event in its transaction.
+    const last = count && (this.db.prepare(`SELECT r.data FROM events AS e JOIN receipts AS r
+      ON r.owner=e.owner AND r.workspace=e.workspace AND r.operation=e.operationId
+      WHERE e.owner=? AND e.workspace=? AND e.kind IN ('operation','dispatch') AND r.expires>?
+      ORDER BY e.sequence DESC LIMIT 1`).get(owner, workspace, now)
+      ?? this.db.prepare('SELECT data FROM receipts WHERE owner=? AND workspace=? AND expires>? ORDER BY expires DESC,rowid DESC LIMIT 1')
+        .get(owner, workspace, now));
+    return {operationCount: count, recentOperation: last ? JSON.parse(last.data) : null};
   }
 
   save(owner, workspace, digest, receipt, inflight = false) {

@@ -32,11 +32,11 @@ export class AccessRegistry {
       CREATE TABLE IF NOT EXISTS grants(client TEXT REFERENCES clients(id) ON DELETE CASCADE,
         task TEXT REFERENCES tasks(id) ON DELETE CASCADE,permission TEXT NOT NULL,PRIMARY KEY(client,task));`);
     const taskColumns = new Set(this.db.prepare('PRAGMA table_info(tasks)').all().map(field => field.name));
-    for (const [name, type, definition] of [
-      ['name', 'TEXT', "TEXT NOT NULL DEFAULT ''"],
-      ['agentName', 'TEXT', "TEXT NOT NULL DEFAULT ''"],
-      ['createdAt', 'INTEGER', 'INTEGER NOT NULL DEFAULT 0'],
-      ['updatedAt', 'INTEGER', 'INTEGER NOT NULL DEFAULT 0'],
+    for (const [name, definition] of [
+      ['name', "TEXT NOT NULL DEFAULT ''"],
+      ['agentName', "TEXT NOT NULL DEFAULT ''"],
+      ['createdAt', 'INTEGER NOT NULL DEFAULT 0'],
+      ['updatedAt', 'INTEGER NOT NULL DEFAULT 0'],
     ]) {
       if (!taskColumns.has(name)) this.db.exec(`ALTER TABLE tasks ADD COLUMN ${name} ${definition}`);
     }
@@ -91,7 +91,8 @@ export class AccessRegistry {
     if (permission === 'read' && !readMethods.has(method)) fail('forbidden');
     const scopedMethod = permission === 'read' && method === 'observe' ? 'observeReadOnly' : method;
     const result = await engine.call(scopedMethod,validateRequest(method,params),this.owner(task),client);
-    if (!this.permission(client,task) || (client !== 'local' &&
+    const current = this.permission(client,task);
+    if (!current || (current === 'read' && permission !== 'read') || (client !== 'local' &&
         !this.db.prepare('SELECT id FROM clients WHERE id=?').get(client))) fail('forbidden');
     return result;
   }
@@ -100,18 +101,13 @@ export class AccessRegistry {
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) fail('invalid_params');
     const rows = this.db.prepare(
       'SELECT id AS workspaceId,name,agentName,createdAt,updatedAt FROM tasks WHERE owner=? ORDER BY COALESCE(updatedAt,createdAt) DESC LIMIT ?'
-    ).all(client, Math.min(100, limit * 2));
+    ).all(client, limit + engine.workspaces.size);
     const history = rows.filter(row => !engine.workspaces.has(row.workspaceId));
     return history.slice(0, limit).map(row => {
-      const operations = engine.store.list(client, row.workspaceId, 0, 8).operations;
-      const latest = operations.at(-1) || null;
-      return {
-        ...row,
-        state: latest?.state === 'failed' ? 'failed' : 'completed',
-        mode: 'closed',
-        operationCount: operations.length,
-        recentOperation: latest,
-      };
+      const summary = engine.store.operationSummary(client, row.workspaceId);
+      const state = summary.recentOperation?.state;
+      return { ...row, mode: 'closed', ...summary,
+        state: ['failed', 'cancelled', 'outcome_unknown'].includes(state) ? state : 'completed' };
     });
   }
   async admin(engine, method, {name, principalId, workspaceId, permission, origin, allow}) {

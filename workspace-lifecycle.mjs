@@ -246,7 +246,8 @@ export async function close(service, ws, reason = 'explicit_close') {
         return;
       }
       if (!page.isClosed() && service.releaseTab) await service.releaseTab(page,ws.id,id).catch(() => {});
-      await page.close().catch(() => {});
+      try { await page.close().catch(() => {}); }
+      finally { tab.unregister(); }
     }));
   } else await ws.context.close();
   service.workspaces.delete(ws.id);

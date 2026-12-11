@@ -5,24 +5,31 @@ import { ServiceError, allowedPageOrigin, clearFrameRefs, clearRefs, fail, publi
 import {workflowRequest,workflowOrigin,performWorkflow} from './site-workflow.mjs';
 import { agentMethods, capabilityProfiles, limits } from './api-contract.mjs';
 import {UploadGrants} from './uploads.mjs';
-import {attachDialogs, discardDialog, respondDialog} from './page-dialogs.mjs';
-import { installPopupBridge } from './managed-popup.mjs';
+import {discardDialog, respondDialog} from './page-dialogs.mjs';
 import { VisualPages, visualActions, validateVisualAction } from './visual-page.mjs';
+import { createNativeCdpAdapter, installNativeNetworkPolicy } from './native-cdp-adapter.mjs';
 import { profileId as serviceProfileId } from './paths.mjs';
 import { WorkspaceDownloads } from './downloads.mjs';
 import { WorkspaceScheduler } from './scheduler.mjs';
-import { inspectDocument, readDocumentSummary, frameAllowed, observeFrames } from './page-observation.mjs';
-import { blockedRequests, rememberBlock, routeWorkspace } from './network-policy.mjs';
+import { readDocumentSummary } from './page-observation.mjs';
+import { blockedRequests, recordBlocked, rememberBlock } from './network-policy.mjs';
 import { createHash, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { ReceiptStore } from './receipt-store.mjs';
 import { DesktopFrames, enqueueHuman, navigatePage, pageInput, pageLocation, refreshTitle, releaseInput } from './desktop-page.mjs';
-import { privacyCapabilities } from './privacy-config.mjs';
+import { privacyCapabilities, redactSensitiveText } from './privacy-config.mjs';
 import { buildProfile } from './build-profile.mjs';
 import path from 'node:path';
 import { stateDir } from './paths.mjs';
 import { OutputStore } from './output-store.mjs';
 import { ActivityNotifier } from './activity-notifier.mjs';
+
+const packageVersion = (() => {
+  try { return JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version || 'unknown'; }
+  catch { return 'unknown'; }
+})();
+const packagedRuntime = import.meta.url.includes('.app/Contents/Resources/app/');
 
 function observationMatch(ws, match) {
   if (!match) return {};
@@ -50,14 +57,42 @@ function observationText(ws,text,window) {
     if(!hidden[i]) clean+=text[i];
     else if(!i || !hidden[i-1]) clean+='[redacted]';
   }
-  return clean;
+  return redactSensitiveText(clean);
+}
+
+export function pdfUrl(value) {
+  try {
+    const url = new URL(value);
+    return /\.pdf$/i.test(url.pathname);
+  } catch { return false; }
+}
+
+function pdfViewerUrl(value) {
+  return typeof value === 'string' && /^chrome-extension:\/\/(?:mhjfbmdgcfjbbpaeojofohoefgiehjai\/|[^/]+\/(?:pdf|viewer))/i.test(value);
+}
+
+// Chromium's built-in PDF viewer does not expose the document text through
+// the page observer. Keep that limitation explicit so an empty observation is
+// actionable instead of being mistaken for an empty report.
+export function documentStatus(tab) {
+  const info = tab.documentInfo;
+  if (!info?.kind) return undefined;
+  return {
+    kind: info.kind,
+    status: info.status,
+    ...(info.contentType && {contentType: info.contentType}),
+    ...(info.origin && {origin: info.origin}),
+    nextAction: info.status === 'loading' ? 'wait' : 'download',
+    reason: 'browser_pdf_viewer',
+  };
 }
 
 const statusQueries = new Set(['getWorkspace', 'visualStatus', 'listDownloads', 'listOutputs', 'readOutput',
+  'listConsole',
   'listUploads', 'getOperation', 'diagnoseOperation', 'listOperations', 'listEvents', 'eventCursor',
-  'waitForEvent', 'getRecoverySummary']);
+  'waitForEvent', 'getRecoverySummary', 'exportWorkspaceHistory']);
 
-const observationScopeKeys = Object.freeze(['name', 'region', 'locator', 'limit', 'frameControls', 'includeFrames']);
+const observationScopeKeys = Object.freeze(['name', 'region', 'locator', 'limit', 'frameControls', 'includeFrames', 'cursor']);
 
 function observationScope(params = {}) {
   const scope = {};
@@ -67,7 +102,7 @@ function observationScope(params = {}) {
 
 export class BrowserService {
   constructor(browser, { concurrency = 4, lowMemoryMiB = Number(process.env.OPEN_BROWSER_LOW_MEMORY_MIB || 0), idleTimeoutMs = 30 * 60_000, sharedContext, groupTab, onActivity, onActionTarget,
-    journalPath, tabRecovery, releaseTab, setInputGuard, withAgentInput, inputGuardMode, readOnlyObserver = readDocumentSummary } = {}) {
+    journalPath, tabRecovery, releaseTab, setInputGuard, withAgentInput, inputGuardMode, nativeAdapter, readOnlyObserver = readDocumentSummary } = {}) {
     if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 16) fail('invalid_concurrency');
     if (!Number.isSafeInteger(idleTimeoutMs) || idleTimeoutMs <= 0) fail('invalid_idle_timeout');
     this.tabRecovery = tabRecovery;
@@ -83,18 +118,24 @@ export class BrowserService {
         void this.handOff(ws, undefined, false).catch(() => {});
     });
     this.readOnlyObserver = readOnlyObserver;
+    this.nativeAdapter = nativeAdapter;
     this.actors = new AsyncLocalStorage();
     this.store = new ReceiptStore(journalPath, () => this.actors.getStore());
     this.outputs = new OutputStore(path.join(stateDir, 'open-browser-deliveries'));
     this.onActivity = onActivity;
     this.onActionTarget = onActionTarget;
-    this.frames = new DesktopFrames();
-    this.visual = new VisualPages();
+    this.frames = new DesktopFrames(nativeAdapter);
+    this.visual = new VisualPages(nativeAdapter);
     this.workspaces = new Map();
     this.slots = new WorkspaceScheduler(concurrency, { lowMemoryMiB });
     this.pending = 0;
     this.creatingContext = Promise.resolve();
     this.protocol = null;
+    // Workspace creation can happen concurrently. Keep native adapter
+    // discovery single-flight so each BrowserService owns one CDP listener.
+    // Multiple discovery sockets would each attach to every popup target and
+    // can stall the opener while Chromium negotiates duplicate sessions.
+    this.nativeAdapterPromise = null;
     this.stopped = false;
     this.idleTimeoutMs = idleTimeoutMs;
     this.notifier = new ActivityNotifier(onActivity, workspaceId => this.workspaces.has(workspaceId));
@@ -109,62 +150,29 @@ export class BrowserService {
   }
 
   notify(ws) {
-    if (!this.stopped) this.tabRecovery?.refresh(ws);
+    // Native target/page events can arrive while the browser is being torn
+    // down. Once shutdown starts, no asynchronous observer may touch the
+    // recovery database or wake waiters that are already being disposed.
+    if (this.stopped) return;
+    this.tabRecovery?.refresh(ws);
     if (ws.mode === 'agent' || ws.mode === 'closed' || ws.finishing) {
       for (const resume of ws.controlWaiters || []) resume();
     }
     this.notifier.notify(ws);
   }
 
-  invalidateObservation(tab) {
-    if (tab) tab.observationCache = undefined;
-  }
-
-  async observationRevision(tab) {
-    try {
-      return await tab.page.evaluate(() => {
-        const key = '__openBrowserObservationRevision';
-        if (!Number.isSafeInteger(window[key])) {
-          window[key] = 1;
-          const ignored = node => node?.closest?.('[data-open-browser-activity],[data-open-browser-target],[data-open-browser-agent-cursor],[data-open-browser-label]');
-          const observer = new MutationObserver(records => {
-            if (records.some(record => {
-              if (record.type === 'attributes' && ignored(record.target)) return false;
-              if (record.type === 'childList' && [...record.addedNodes, ...record.removedNodes].every(ignored)) return false;
-              return true;
-            })) window[key]++;
-          });
-          observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
-          Object.defineProperty(window, '__openBrowserObservationObserver', { value: observer, configurable: true });
-        }
-        return window[key];
-      });
-    } catch {
-      return null;
-    }
-  }
-
-  notifyTarget(ws, tab, el, documentId, controlGeneration, origin, actionKind = 'action') {
-    if (!this.onActionTarget) return;
+  notifyNativeTarget(ws, tab, ref, documentId, controlGeneration, origin, actionKind = 'action') {
+    if (!this.onActionTarget || !this.nativeAdapter?.targetBounds) return;
     const ticket = Symbol();
     tab.latestTarget = ticket;
-    // Coordinates are advisory. Capture geometry alongside the real action,
-    // without scrolling the page or delaying dispatch for a desktop effect.
-    const viewport = tab.page.viewportSize() ||
-      tab.page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }));
-    void Promise.all([el.boundingBox(), viewport]).then(([box, size]) => {
+    void this.nativeAdapter.targetBounds(tab, ref).then(box => {
       if (!box || tab.latestTarget !== ticket || ws.pages.get(tab.id) !== tab || tab.page.isClosed() ||
           ws.mode !== 'agent' || ws.generation !== controlGeneration || tab.documentId !== documentId ||
           allowedPageOrigin(ws, tab) !== origin) return;
-      const left = Math.max(0, box.x), right = Math.min(size.width, box.x + box.width);
-      const top = Math.max(0, box.y), bottom = Math.min(size.height, box.y + box.height);
-      if (!(right > left && bottom > top)) return;
-      const target = { workspaceId: ws.id, pageId: tab.id, documentId, controlGeneration,
-        x: (left + right) / 2, y: (top + bottom) / 2, origin };
-      Object.defineProperty(target, 'actionKind', { value: actionKind, enumerable: false });
-      this.store.event(ws.owner, ws.id, 'action', 'running', null, null,
-        { pageId: tab.id, resourceId: String(actionKind).slice(0, 64) });
-      return this.onActionTarget(target);
+      const target = {workspaceId:ws.id, pageId:tab.id, documentId, controlGeneration,
+        x:box.x, y:box.y, origin};
+      Object.defineProperty(target, 'actionKind', {value:actionKind, enumerable:false});
+      this.onActionTarget(target);
     }).catch(() => {});
   }
 
@@ -176,7 +184,7 @@ export class BrowserService {
     if (this.stopped) fail('service_stopped');
     if (typeof clientId !== 'string' || !clientId) fail('unauthorized');
     if (!params || typeof params !== 'object' || Array.isArray(params)) fail('invalid_params');
-    if (method === 'capabilities') return {version:1,contractVersion:2,buildProfile,methods:agentMethods,capabilities:capabilityProfiles,limits,privacy:privacyCapabilities(),visual:{enabled:this.visual.enabled,actions:this.visual.enabled ? visualActions : []}};
+    if (method === 'capabilities') return {version:1,contractVersion:2,packageVersion,runtime:'native-cdp',packaged:packagedRuntime,buildProfile,methods:agentMethods,capabilities:capabilityProfiles,limits,privacy:privacyCapabilities(),visual:{enabled:this.visual.enabled,actions:this.visual.enabled ? visualActions : []}};
     if(method==='runWorkflow') {
       params=workflowRequest(params);
       method='act';
@@ -188,6 +196,13 @@ export class BrowserService {
     if (method === 'eventCursor') return this.store.cursor(clientId,params.workspaceId);
     if (method === 'waitForEvent') return this.store.waitForEvent(clientId,params);
     if (method === 'listEvents') return this.store.events(clientId, params.workspaceId, params.after, params.limit);
+    if (method === 'exportWorkspaceHistory') {
+      const result = this.store.exportHistory(clientId, params.workspaceId, params);
+      return {schemaVersion: 1, workspaceId: params.workspaceId,
+        exportedAt: new Date().toISOString(), retention: {retentionDays: 7},
+        range: {operationsAfter: params.operationsAfter ?? 0, eventsAfter: params.eventsAfter ?? 0,
+          limit: params.limit ?? 100, maxItems: params.maxItems ?? 1000}, ...result};
+    }
     if (method === 'getRecoverySummary') {
       const live = this.workspaces.get(params.workspaceId);
       const ws = live?.owner === clientId ? live : undefined;
@@ -223,14 +238,11 @@ export class BrowserService {
       fail('profile_mismatch');
     const ws = this.workspaces.get(params.workspaceId);
     if (!ws || ws.owner !== clientId) {
-      if (['listOutputs', 'readOutput'].includes(method)) {
-        const {records} = this.store.recoveryObjects(clientId, params.workspaceId, 0, 100);
-        const known = records.some(record => record.kind === 'output' &&
-          (method === 'listOutputs' || record.id === params.outputId));
-        if (known) {
-          return method === 'listOutputs' ? this.outputs.list(params.workspaceId) :
-            this.outputs.read(params.workspaceId, params.outputId, params);
-        }
+      if (method === 'listOutputs' || method === 'readOutput') {
+        const ids = this.store.outputIds(clientId, params.workspaceId, method === 'readOutput' ? params.outputId : undefined);
+        if (method === 'readOutput' && ids.has(params.outputId))
+          return this.outputs.read(params.workspaceId, params.outputId, params);
+        if (method === 'listOutputs' && ids.size) return this.outputs.list(params.workspaceId, ids);
       }
       const past = this.store.get(clientId, params.workspaceId, params.operationId);
       if (past && method === 'getOperation') return past.receipt;
@@ -250,7 +262,12 @@ export class BrowserService {
       case 'canvasSnapshot': return this.enqueue(ws, async () => {
         const tab = this.tab(ws, params.pageId);
         const origin = requirePageOrigin(ws, tab), documentId = tab.documentId, controlGeneration = ws.generation;
-        const data = await tab.page.evaluate(inspectDocument, {canvas:true, origins:[origin]});
+        const nativeBridge = this.nativeAdapter?.canvasSnapshot
+          ? await this.nativeAdapter.canvasSnapshot(tab, [origin]).catch(error => {
+            if (!['native_cdp_unavailable','native_target_unavailable','target_closed','target_unavailable','cdp_error','evaluation_failed'].includes(error.code)) throw error;
+            return null;
+          }) : null;
+        const data = nativeBridge;
         this.requireControl(ws, controlGeneration);
         if (!data || ws.pages.get(tab.id) !== tab || tab.documentId !== documentId || requirePageOrigin(ws, tab) !== origin)
           fail('stale_observation');
@@ -258,12 +275,15 @@ export class BrowserService {
           for (const field of ['id','label','text','source','target']) if (field in row) row[field] = redact(ws, row[field]);
         }
         if (data.adapter === 'unsupported') {
+          data.semanticStatus = 'unsupported';
           let visualStatus = 'available';
           try { this.visual.authority(ws, tab, this.actors.getStore(), 'agent'); }
           catch (error) { visualStatus = error.code; }
           data.fallback = {dom:'observe', visualStatus, ...(visualStatus === 'available' && {visual:'captureVisual'}),
             ...(visualStatus === 'pixel_permission_required' && {grant:this.sharedContext && ws.owner === this.actors.getStore()
               ? 'extension_pixel_permission' : 'admin.setPixelPermission', origin})};
+        } else {
+          data.semanticStatus = 'available';
         }
         const snapshotVersion = createHash('sha256').update(JSON.stringify([documentId,controlGeneration,data])).digest('hex');
         return {workspaceId:ws.id,pageId:tab.id,documentId,controlGeneration,snapshotVersion,...data};
@@ -297,6 +317,7 @@ export class BrowserService {
         return result;
       }
       case 'listDownloads': return ws.downloads.list();
+      case 'listConsole': return this.listConsole(ws, params);
       case 'listOutputs': return ws.downloads.listOutputs();
       case 'readOutput': return ws.downloads.readOutput(params.outputId, params);
       case 'cancelDownload':
@@ -382,11 +403,9 @@ export class BrowserService {
             this.tab(ws, params.pageId).documentId !== params.documentId ||
             !['documentId','controlGeneration','operationId','origin','credentialRef'].every(k => request[k] === params[k]) ||
             !allowedPageOrigin(ws,this.tab(ws,params.pageId))) fail('stale_credential_request');
-        if(request.frameId) {
-          const tab=this.tab(ws,params.pageId);
-          const frame=tab.page.frames().find(frame=>tab.frameDocuments.get(frame)?.frameId===request.frameId);
-          if(!frame || URL.parse(frame.url())?.origin!==params.origin || !await frameAllowed(frame,ws.origins)) fail('stale_credential_request');
-        } else if(allowedPageOrigin(ws,this.tab(ws,params.pageId))!==params.origin) fail('stale_credential_request');
+        if (allowedPageOrigin(ws,this.tab(ws,params.pageId)) !== params.origin &&
+          ![...this.tab(ws,params.pageId).nativeFrameRefOrigins?.values() || []].includes(params.origin))
+          fail('stale_credential_request');
         return this.setCredential(ws, params);
       }
       case 'finishWorkspace': return finish(this, ws, params);
@@ -404,7 +423,11 @@ export class BrowserService {
           if (ws.mode === 'agent' && tab?.dialog?.info.operationId === op.receipt.operationId) discardDialog(tab);
           op.cancel = true;
           op.controller?.abort();
-          if (op.receipt.state === 'queued') op.receipt.state = 'cancelled';
+          if (op.receipt.state === 'queued') {
+            op.receipt.state = 'cancelled';
+            op.receipt.phase = 'cancelled';
+            this.store.save(ws.owner, ws.id, op.digest, op.receipt);
+          }
           this.notify(ws);
         }
         return this.waitReceipt(ws, op, params.waitMs);
@@ -454,10 +477,21 @@ export class BrowserService {
         inputTail: Promise.resolve(), inputPending: 0,
         popupTasks: new Set(), jobs: new Set(), recent: null, credentialRequests: new Map() };
       ws.uploads = new UploadGrants();
-      ws.downloads = new WorkspaceDownloads(ws, this.outputs);
+      ws.downloads = new WorkspaceDownloads(ws, this.outputs, {
+        onRejected: ({ pageId, resourceId, origin, reason }) => {
+          const tab = ws.pages.get(pageId);
+          recordBlocked(tab?.page, origin, 'download', reason);
+          const parsed = URL.parse(origin);
+          if (parsed && ['http:', 'https:'].includes(parsed.protocol))
+            rememberBlock(ws, parsed.origin, 'navigation', 'download', reason);
+          const op = [...ws.jobs].find(job => job.pageId === pageId && job.dispatched);
+          this.store.event(ws.owner, ws.id, 'download', reason, op?.receipt.operationId, null, { pageId, resourceId });
+          this.notify(ws);
+        },
+      });
       if (!this.sharedContext) {
         context.setDefaultTimeout(5000);
-        ws.networkRelease = await this.routeWorkspace(context, ws);
+        ws.networkRelease = async () => {};
         ws.onPage = page => this.register(ws, page);
         context.on('page', ws.onPage);
       }
@@ -490,7 +524,7 @@ export class BrowserService {
   }
 
   async allocateContext() {
-    // Playwright does not expose the Chromium context ID. Serialize only
+    // Chromium exposes context IDs through the browser CDP session. Serialize only
     // context allocation; never guess if another component creates one too.
     const protocol = await this.protocol;
     const allocation = this.creatingContext.then(async () => {
@@ -509,8 +543,6 @@ export class BrowserService {
     this.creatingContext = allocation.then(() => {}, () => {});
     return allocation;
   }
-
-  routeWorkspace(target, ws) { return routeWorkspace(target, ws, !!this.sharedContext); }
 
   refreshBoundPage(ws, pageId) {
     return this.enqueue(ws, async () => {
@@ -538,31 +570,39 @@ export class BrowserService {
     ws.everRegistered = true;
     const existing = [...ws.pages.values()].find(tab => tab.page === page);
     if (existing) return existing;
-    const tab = { id: pageId, page, documentId: randomUUID(), refs:new Map(), frameRefs:new Map(), frameDocuments:new WeakMap(), frameIds:new WeakMap(), cursors:new Map(), frameRevision:0, title: '',
-      heldKeys: new Set(), heldButtons: new Set() };
+    const tab = { id: pageId, page, nativePage: page.nativePage, lastOrigin: URL.parse(page.url())?.origin, documentId: randomUUID(), cursors:new Map(), frameRevision:0, title: '', documentInfo: undefined,
+      heldKeys: new Set(), heldButtons: new Set(), consoleEntries: [], consoleSequence: 0 };
     tab.extensionSync = !!this.groupTab;
     ws.securityChallenge = null;
     this.store.remember(ws.owner, ws.id, 'page', tab.id, {origin: ws.singleTab ? allowedPageOrigin(ws, tab) : null});
     ws.pages.set(tab.id, tab);
-    const releaseDialogs = attachDialogs(ws,tab,()=>{
-      const info=tab.dialog.info;
-      this.store.event(ws.owner,ws.id,'dialog','opened',info.operationId,null,{pageId:tab.id,resourceId:info.dialogId});
-      this.notify(ws);
-    });
+    const releaseDialogs = () => {
+      const cleanup = tab.nativeDialogCleanup;
+      tab.nativeDialogCleanup = undefined;
+      void cleanup?.().catch?.(() => {});
+    };
     const navigated = frame => {
       if (frame !== page.mainFrame()) {
         tab.frameRevision++;
-        tab.frameDocuments.delete(frame);
         clearFrameRefs(tab);
-        if(ws.credentialRequests.get(tab.id)?.frameId) ws.credentialRequests.delete(tab.id);
         return;
       }
       ws.credentialRequests.delete(tab.id);
       tab.title = '';
+      const url = frame.url();
+      const parsedOrigin = URL.parse(url)?.origin;
+      if (parsedOrigin) tab.lastOrigin = parsedOrigin;
+      tab.documentInfo = pdfUrl(url) ? {kind:'pdf', status:'loading', origin:URL.parse(url)?.origin} :
+        (pdfViewerUrl(url) && tab.documentInfo?.kind === 'pdf' ? tab.documentInfo : undefined);
       ws.securityChallenge = null;
       tab.documentId = randomUUID();
-      this.invalidateObservation(tab);
+      // Console entries are scoped to the current document. Keep the cursor
+      // monotonic so a caller can poll without accidentally re-reading a
+      // previous page after navigation.
+      tab.consoleEntries.length = 0;
       clearRefs(tab);
+      tab.nativeRefs?.clear();
+      if (!tab.page.nativePage) tab.nativePage = undefined;
       this.notify(ws);
       if (tab.heldKeys.size || tab.heldButtons.size)
         ws.inputTail = ws.inputTail.then(() => releaseInput(tab));
@@ -573,6 +613,14 @@ export class BrowserService {
       try {
         if (response.request().resourceType() !== 'document') return;
         const headers = await response.allHeaders();
+        if (ws.pages.get(tab.id) !== tab || page.isClosed()) return;
+        const contentType = headers['content-type']?.split(';', 1)[0]?.trim().toLowerCase();
+        if (contentType === 'application/pdf' || pdfUrl(response.url())) {
+          const url = URL.parse(response.url());
+          tab.documentInfo = {kind:'pdf', status:response.status() >= 400 ? 'parse_failed' : 'unsupported', contentType:contentType || 'application/pdf', origin:url?.origin};
+        } else if (!pdfViewerUrl(response.url())) {
+          tab.documentInfo = undefined;
+        }
         const mitigated = headers['cf-mitigated']?.toLowerCase() === 'challenge';
         const cloudflare = headers.server?.toLowerCase().includes('cloudflare');
         if (!mitigated && !(cloudflare && response.status() >= 403)) return;
@@ -580,16 +628,30 @@ export class BrowserService {
         if (!url || !['http:', 'https:'].includes(url.protocol)) return;
         ws.securityChallenge = { provider: 'cloudflare', origin: url.origin,
           status: response.status(), detectedAt: Date.now() };
-        this.store.event(ws.owner, ws.id, 'security', 'human_verification_required', null,
-          { pageId: tab.id, origin: url.origin, status: response.status() });
+        this.store.event(ws.owner, ws.id, 'security', 'human_verification_required', null, null, {pageId:tab.id});
         this.notify(ws);
       } catch { /* A closing page cannot change the workspace state. */ }
     };
     const closed = () => {
-      this.store.pageDisposition(ws.owner, ws.id, tab.id, page.isClosed() ? 'closed' : 'released');
+      // Mark the tab before asynchronous cleanup starts. A console attach can
+      // be in flight while a target is closing. Its completion must not leave
+      // a listener attached to the adapter connection after unregister.
+      tab.consoleClosing = true;
+      // A native Target.targetDestroyed event may be delivered after the
+      // service has begun shutdown. ReceiptStore is closed only after the
+      // engine shutdown path, so skip late persistence safely.
+      if (!this.stopped) this.store.pageDisposition(ws.owner, ws.id, tab.id, page.isClosed() ? 'closed' : 'released');
       releaseDialogs();
+      tab.actionNavigationCleanup?.();
+      tab.actionNavigationCleanup = undefined;
       void tab.summarySession?.detach().catch(() => {});
       clearRefs(tab);
+      tab.nativeRefs?.clear();
+      tab.nativePage = undefined;
+      void tab.consoleDetach?.().catch?.(() => {});
+      tab.consoleDetach = undefined;
+      void tab.nativeDownloadTracker?.close().catch(() => {});
+      tab.nativeDownloadTracker = undefined;
       ws.pages.delete(tab.id);
       ws.credentialRequests.delete(tab.id);
       this.notify(ws);
@@ -600,22 +662,87 @@ export class BrowserService {
       const op=[...ws.jobs].find(job=>job.pageId===tab.id && job.dispatched);
       this.store.event(ws.owner,ws.id,'download','receiving',op?.receipt.operationId,null,{pageId:tab.id,resourceId});
     };
-    page.on('download', downloaded);
+    if (!page.nativePage) page.on('download', downloaded);
     page.on('framenavigated', navigated);
     page.on('framedetached', navigated);
     page.on('domcontentloaded', loaded);
     page.on('response', response);
     page.on('close', closed);
     tab.unregister = () => {
-      page.off('download', downloaded);
+      if (!page.nativePage) page.off('download', downloaded);
       page.off('framenavigated', navigated);
       page.off('framedetached', navigated);
       page.off('domcontentloaded', loaded);
       page.off('response', response);
       page.off('close', closed);
+      void tab.nativeDownloadTracker?.close().catch(() => {});
+      tab.nativeDownloadTracker = undefined;
       closed();
     };
     return tab;
+  }
+
+  async attachConsole(ws, tab) {
+    if (!this.nativeAdapter?.attachConsole || !tab?.targetId || tab.consoleDetach || tab.consoleClosing)
+      return;
+    if (tab.consoleAttachPromise) return tab.consoleAttachPromise;
+    tab.consoleAttachPromise = (async () => {
+      const detach = await this.nativeAdapter.attachConsole(tab, entry => {
+        const pageOrigin = allowedPageOrigin(ws, tab);
+        let sourceOrigin = entry?.origin;
+        if (!sourceOrigin) {
+          try { sourceOrigin = entry?.location?.url ? new URL(entry.location.url).origin : ''; }
+          catch { sourceOrigin = ''; }
+        }
+        // Runtime events are emitted for every frame in a target. Keep only
+        // sources explicitly allowed by this workspace. An unknown source is
+        // dropped rather than being attributed to the top-level document.
+        if (this.stopped || ws.pages.get(tab.id) !== tab || tab.page.isClosed() ||
+            !pageOrigin || !sourceOrigin || !ws.origins.has(sourceOrigin)) return;
+        const sequence = ++tab.consoleSequence;
+        const safe = {
+          sequence,
+          documentId: tab.documentId,
+          type: String(entry?.type || 'log').slice(0, 32),
+          text: redact(ws, String(entry?.text || '').slice(0, 4096)),
+          args: Array.isArray(entry?.args)
+            ? entry.args.slice(0, 32).map(value => redact(ws, String(value).slice(0, 2048)))
+            : [],
+          location: {
+            url: redact(ws, String(entry?.location?.url || '').slice(0, 2048)),
+            lineNumber: Number.isInteger(entry?.location?.lineNumber) ? entry.location.lineNumber : 0,
+            columnNumber: Number.isInteger(entry?.location?.columnNumber) ? entry.location.columnNumber : 0,
+          },
+          timestamp: Number.isFinite(entry?.timestamp) ? entry.timestamp : Date.now(),
+        };
+        tab.consoleEntries.push(safe);
+        if (tab.consoleEntries.length > 200) tab.consoleEntries.splice(0, tab.consoleEntries.length - 200);
+        this.notify(ws);
+      });
+      if (this.stopped || tab.consoleClosing || ws.pages.get(tab.id) !== tab || tab.page.isClosed()) {
+        await detach?.().catch?.(() => {});
+        return;
+      }
+      tab.consoleDetach = detach;
+    })().catch(() => {}).finally(() => { tab.consoleAttachPromise = undefined; });
+    return tab.consoleAttachPromise;
+  }
+
+  async listConsole(ws, params) {
+    const tab = this.tab(ws, params.pageId);
+    requirePageOrigin(ws, tab);
+    // Adoption and service restart can finish page registration before the
+    // native Runtime subscription is ready. A read retries the attach so the
+    // caller does not need to know which lifecycle phase won the race.
+    await this.attachConsole(ws, tab);
+    const after = params.after === undefined ? 0 : params.after;
+    const limit = params.limit === undefined ? 100 : params.limit;
+    if (!Number.isSafeInteger(after) || after < 0 || !Number.isInteger(limit) || limit < 1 || limit > 100)
+      fail('invalid_params');
+    const entries = tab.consoleEntries.filter(entry => entry.documentId === tab.documentId && entry.sequence > after);
+    const rows = entries.slice(0, limit).map(entry => ({...entry, args:[...entry.args], location:{...entry.location}}));
+    const nextCursor = entries.length > rows.length ? rows.at(-1)?.sequence ?? after : null;
+    return { workspaceId: ws.id, pageId: tab.id, documentId: tab.documentId, entries: rows, nextCursor };
   }
 
   tab(ws, id) {
@@ -653,6 +780,7 @@ export class BrowserService {
     const lane = job?.pageId || (job?.kind === 'openPage' ? Symbol() : 'workspace');
     const previous = ws.lanes.get(lane) || Promise.resolve();
     const result = previous.then(() => this.slots.run(ws.id, async () => {
+      if (job?.receipt.state === 'cancelled') return;
       this.requireControl(ws, generation);
       if (job?.deadline !== undefined && Date.now() >= job.deadline) fail('run_timeout');
       if (job?.receipt.state === 'queued') {
@@ -710,13 +838,39 @@ export class BrowserService {
           allowedPageOrigin(ws,opener)!==lease.origin) fail('stale_document');
     };
     check();
-    const child=await this.open(ws,url,undefined,{opener,lease,check});
+    let child;
+    child=await this.open(ws,url,undefined,{opener,lease,check});
     (lease.op.receipt.openedPageIds ??= []).push(child.pageId);
     this.store.event(ws.owner,ws.id,'popup','opened',lease.op.receipt.operationId,null,{pageId:opener.id,resourceId:child.pageId});
     return child;
   }
 
+  async ensureNativeAdapter() {
+    if (this.nativeAdapter) return this.nativeAdapter;
+    if (!this.browser) return null;
+    const pending = this.nativeAdapterPromise ??= createNativeCdpAdapter(this.browser, {
+      portFile: this.browser.__openBrowserDevtoolsPortFile || this.browser.host?.portFile,
+    }).catch(() => null);
+    try {
+      this.nativeAdapter = await pending;
+    } finally {
+      if (this.nativeAdapterPromise === pending) this.nativeAdapterPromise = null;
+    }
+    if (this.nativeAdapter) {
+      this.visual.nativeAdapter = this.nativeAdapter;
+      this.frames.nativeAdapter = this.nativeAdapter;
+    }
+    return this.nativeAdapter;
+  }
+
   async open(ws, url, job, popup) {
+    await this.ensureNativeAdapter();
+    if (!this.nativeAdapter) fail('native_cdp_required');
+    // Discover the native control plane when the first page is opened. A
+    // workspace can still be created for history and scheduler operations on
+    // a service that has no browser endpoint.
+    this.visual.nativeAdapter = this.nativeAdapter;
+    this.frames.nativeAdapter = this.nativeAdapter;
     if (ws.singleTab) fail('single_tab_scope');
     const origin = webOrigin(url);
     if (!ws.origins.size && !ws.resourceOrigins.has(origin)) ws.origins.add(origin);
@@ -725,7 +879,7 @@ export class BrowserService {
       fail('origin_denied');
     }
     // Chromium can activate the first window in a new context even if
-    // Playwright sends only page-local input later. Request background at
+    // page-local input is sent later. Request background at
     // creation; the marker selects our exact target among concurrent popups.
     const marker = 'about:blank#open-browser-' + randomUUID();
     const protocol = await this.protocol;
@@ -757,12 +911,22 @@ export class BrowserService {
         // override applies only to the workspace target and its navigation.
         await session.send('Network.setBypassServiceWorker', { bypass: true });
         networkSession = session;
-        networkRelease = await this.routeWorkspace(page, ws);
+        networkRelease = ws.networkMode === 'browser' ? async () => {} : this.nativeAdapter?.installNetworkPolicy
+          ? await this.nativeAdapter.installNetworkPolicy({targetId, page}, {origins:ws.origins, resourceOrigins:ws.resourceOrigins, browserContextId: ws.browserContextId,
+            onBlocked:(origin, scope, resourceType, reason) => { rememberBlock(ws, origin, scope, resourceType, reason); this.notify(ws); }})
+          : await installNativeNetworkPolicy({
+            on: (event, handler) => session.on(event, handler), off: (event, handler) => session.off(event, handler),
+            send: (method, params) => session.send(method, params),
+          }, session, {origins:ws.origins, resourceOrigins:ws.resourceOrigins, browserContextId: ws.browserContextId});
+      } else if (this.nativeAdapter && page.nativePage) {
+        networkRelease = ws.networkMode === 'browser' ? async () => {} : await this.nativeAdapter.installNetworkPolicy({targetId, page}, {origins:ws.origins, resourceOrigins:ws.resourceOrigins, browserContextId: ws.browserContextId,
+          onBlocked:(origin, scope, resourceType, reason) => { rememberBlock(ws, origin, scope, resourceType, reason); this.notify(ws); }});
       }
       if (ws.mode === 'closed') fail('workspace_closed');
       const tab = this.register(ws, page);
       tab.targetId = targetId;
       tab.createdByAgent = true;
+      await this.attachConsole(ws, tab);
       if (popup) {
         popup.check();
         tab.openerPageId=popup.opener.id;
@@ -770,7 +934,8 @@ export class BrowserService {
       }
       tab.networkRelease = networkRelease;
       tab.networkSession = networkSession;
-      tab.releasePopups=await installPopupBridge(page, (token,href) => {
+      await this.installNativeDownloadTracker(ws, tab);
+      const acceptPopup = (token,href) => {
         const lease=tab.popupLease;
         if (!lease || token!==lease.token || Date.now()>lease.armDeadline) return;
         if (!href) {
@@ -779,6 +944,7 @@ export class BrowserService {
         }
         if (!lease.until || Date.now()>lease.until) return;
         tab.popupLease=undefined;
+        if (lease.expiryTimer) clearTimeout(lease.expiryTimer);
         const task=this.openPopup(ws,tab,lease,href);
         // Drain already-started opens before local takeover or finishing releases pages.
         ws.popupTasks.add(task);
@@ -789,38 +955,102 @@ export class BrowserService {
           throw error;
         });
         return lease.opening.then(()=>{},()=>{});
-      });
+      };
+      if (!this.nativeAdapter?.installPopupBridge) fail('native_popup_required');
+      tab.releasePopups = await this.nativeAdapter.installPopupBridge(tab, acceptPopup);
+      if (this.nativeAdapter?.attachDialogs) {
+        tab.nativeDialogCleanup = await this.nativeAdapter.attachDialogs(tab, dialog => {
+          const origin = URL.parse(tab.page.url() || tab.nativePage?.targetInfo?.url)?.origin;
+          const op = [...ws.jobs].find(job => job.pageId === tab.id && job.dispatched);
+          if (!op || tab.dialog || ws.mode !== 'agent' || !ws.origins.has(origin)) {
+            void dialog.handle({accept:false}).catch(() => {});
+            return;
+          }
+          const message = [...ws.credentials.values()].reduce((text, secret) => text.replaceAll(secret, '[redacted]'), String(dialog.message || '')).slice(0, 1024);
+          const info = {dialogId:randomUUID(), pageId:tab.id, documentId:tab.documentId, origin, operationId:op.receipt.operationId, type:dialog.type, message};
+          tab.dialog = {dialog:{accept:text => dialog.handle({accept:true,promptText:text}), dismiss:() => dialog.handle({accept:false})}, info};
+          (op.receipt.dialogIds ??= []).push(info.dialogId);
+          this.notify(ws);
+        });
+      }
       if (job) job.pageId = tab.id;
       this.notify(ws);
       if (this.sharedContext) await this.syncTab(ws, tab);
       // Register the tab with the extension before attaching the fallback
       // capture layer so its debugger state is established first.
       if (ws.mode === 'agent') await this.setInputGuard?.(ws, tab, true);
-      let firstRequest;
       if (popup) {
-        // Recheck in the actual request handler as well as before goto. A handoff
-        // may arrive after Chromium schedules navigation but before routing.
+        // Recheck immediately before navigation. A handoff may arrive while
+        // the target is being prepared.
         popup.check();
-        firstRequest=async route=>{
-          try { popup.check(); } catch { return route.abort('blockedbyclient'); }
-          return route.fallback();
-        };
-        await page.route('**/*',firstRequest);
       }
       try {
         popup?.check();
-        await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 15000 });
+        if (!this.nativeAdapter?.navigate || !tab.targetId) fail('native_cdp_required');
+        await this.nativeAdapter.navigate(tab, url, {timeoutMs:15000, allowedOrigins:[...ws.origins]});
         popup?.check();
-      } finally {
-        if (firstRequest) await page.unroute('**/*',firstRequest).catch(()=>{});
-      }
+      } finally { /* Native CDP owns navigation and request policy. */ }
       await refreshTitle(ws, tab);
       return { workspaceId: ws.id, pageId: tab.id };
     } catch (error) {
       await protocol.send('Target.closeTarget', { targetId }).catch(() => {});
+      if (error.code === 'navigation_timeout') fail('navigation_failed');
       if (error.code) throw error;
       fail('navigation_failed');
     }
+  }
+
+  async installNativeDownloadTracker(ws, tab) {
+    if (tab.nativeDownloadTracker || !(tab.nativePage || tab.page.nativePage)) return;
+    if (!this.nativeAdapter) await this.ensureNativeAdapter();
+    if (!this.nativeAdapter?.createDownloadTracker) return;
+    const downloadDir = ws.browserContextId
+      ? path.join(stateDir, 'open-browser-downloads', ws.id)
+      : path.join(stateDir, 'open-browser-downloads', 'shared');
+    tab.nativeDownloadTracker = await this.nativeAdapter.createDownloadTracker(tab, {
+      downloadDir,
+      ...(ws.browserContextId ? { browserContextId: ws.browserContextId } : {}),
+    });
+    tab.nativeDownloadTracker.on('begin', item => {
+      const resourceId = ws.downloads.receiveNative(tab.id, item);
+      if (!resourceId) return;
+      const op = [...ws.jobs].find(job => job.pageId === tab.id && job.dispatched);
+      this.store.event(ws.owner, ws.id, 'download', 'receiving', op?.receipt.operationId, null, {pageId:tab.id, resourceId});
+      const readCurrent = () => {
+        const tracker = tab.nativeDownloadTracker;
+        if (!tracker || tracker.closed) return { state: 'canceled' };
+        try { return tracker.get(item.id); }
+        catch { return { state: 'canceled' }; }
+      };
+      const handle = {
+        url: () => item.url,
+        suggestedFilename: () => item.suggestedFilename,
+        async path() {
+          for (;;) {
+            const current = readCurrent();
+            if (current?.state === 'completed' && current.filePath) return current.filePath;
+            if (current?.state === 'canceled') throw new Error('download_cancelled');
+            if (current?.state === 'interrupted') throw new Error('download_failed');
+            await new Promise(resolve => setTimeout(resolve, 25));
+          }
+        },
+        async failure() {
+          for (;;) {
+            const current = readCurrent();
+            if (current?.state === 'completed') return null;
+            if (current?.state === 'canceled') return 'cancelled';
+            if (current?.state === 'interrupted') return 'download_failed';
+            await new Promise(resolve => setTimeout(resolve, 25));
+          }
+        },
+      };
+      tab.nativeDownloadHandles ??= new Map();
+      tab.nativeDownloadHandles.set(item.id, handle);
+      tab.page.emit('download', handle);
+    });
+    tab.nativeDownloadTracker.on('progress', item => ws.downloads.updateNative(item.guid, item));
+    tab.nativeDownloadTracker.on('complete', item => ws.downloads.updateNative(item.guid, item));
+    tab.nativeDownloadTracker.on('cancel', item => ws.downloads.updateNative(item.guid, item));
   }
 
   setCredential(ws, { origin, credentialRef, value }) {
@@ -831,7 +1061,6 @@ export class BrowserService {
     const key = target + '\n' + credentialRef;
     if (ws.credentials.size >= 128 && !ws.credentials.has(key)) fail('credential_limit');
     ws.credentials.set(key, value);
-    for (const tab of ws.pages.values()) this.invalidateObservation(tab);
     for (const [pageId, request] of ws.credentialRequests) {
       if (request.origin === target && request.credentialRef === credentialRef)
         ws.credentialRequests.delete(pageId);
@@ -844,94 +1073,15 @@ export class BrowserService {
     const { documentId } = tab;
     const generation = ws.generation;
     this.requireControl(ws, generation);
-    requirePageOrigin(ws, tab);
-    const text = await tab.page.evaluate(inspectDocument, true);
+    const origin = requirePageOrigin(ws, tab);
+    const padding = Math.max(0, ...Array.from(ws.credentials.values(), value => value.length - 1));
+    if (!this.nativeAdapter?.readText) fail('native_cdp_required');
+    const result = await this.nativeAdapter.readText(tab, [origin], {textOnly:true, padding});
     this.requireControl(ws, generation);
-    if (documentId !== tab.documentId) fail('stale_observation');
-    requirePageOrigin(ws, tab);
+    if (!result || documentId !== tab.documentId || ws.pages.get(tab.id) !== tab || tab.page.isClosed() ||
+        requirePageOrigin(ws,tab) !== origin) fail('stale_observation');
     return { workspaceId: ws.id, pageId: tab.id, observationId: randomUUID(), documentId, controlGeneration: generation,
-      text: redact(ws, text) };
-  }
-
-  async observeFrameControls(ws,tab,options,offsets,readOnly,check) {
-    const refs=new Map(), next=new Map(), frames=[];
-    let remaining=options.limit,remainingText=8000;
-    try {
-      for(const frame of tab.page.frames().filter(frame=>frame.parentFrame())) {
-        if(offsets && !offsets.has(frame)) continue;
-        if(!await frameAllowed(frame,ws.origins)) continue;
-        if(frames.length>=16 || (!remaining && !remainingText)) {next.set(frame,offsets?.get(frame) ?? {});continue;}
-        let document=tab.frameDocuments.get(frame);
-        if(!document) {
-          const frameId=tab.frameIds.get(frame) ?? randomUUID();
-          tab.frameIds.set(frame,frameId);
-          document={frameId,documentId:randomUUID(),origin:webOrigin(frame.url())};
-          tab.frameDocuments.set(frame,document);
-        }
-        const settings={name:options.name,region:options.region,padding:options.padding,limit:remaining,textLimit:remainingText,
-          ...offsets?.get(frame),origins:[...ws.origins]};
-        let snapshot,nodes,handles;
-        try {
-          snapshot=await frame.evaluateHandle(inspectDocument,settings);
-          const summary=await snapshot.evaluate(result=>result?.summary);
-          if(!summary || summary.origin!==document.origin || !ws.origins.has(summary.origin)) continue;
-          if(!readOnly) {
-            nodes=await snapshot.getProperty('nodes');
-            handles=await nodes.getProperties();
-          }
-          if(!await frameAllowed(frame,ws.origins) || tab.frameDocuments.get(frame)!==document) fail('stale_observation');
-          const elements=summary.details.map(({role,name,options,...state},i)=>{
-            const info={role,name:redact(ws,name),...state};
-            if(readOnly) return info;
-            const handle=handles.get(String(i))?.asElement();
-            if(!handle) fail('stale_observation');
-            const ref=randomUUID();
-            refs.set(ref,{frame,document,handle,actor:this.actors.getStore()});
-            handles.delete(String(i));
-            const choices=options?.map(({label,value})=>({label:redact(ws,label),value:redact(ws,value)}));
-            return {...info,ref,...(choices && {options:choices})};
-          });
-          frames.push({...document,text:observationText(ws,summary.text,summary.textWindowInfo),elements});
-          remaining-=elements.length;remainingText-=summary.text.length;
-          if(summary.next) next.set(frame,summary.next);
-        } finally {
-          await Promise.all([snapshot,nodes,...(handles?.values() ?? [])].filter(Boolean).map(h=>h.dispose().catch(()=>{})));
-        }
-        check();
-      }
-      return {refs,next,frames};
-    } catch(error) {
-      for(const {handle} of refs.values()) await handle.dispose().catch(()=>{});
-      throw error;
-    }
-  }
-
-  async checkFrameRef(ws,tab,ref,entry) {
-    if(!entry) return;
-    if(tab.frameRefs.get(ref)!==entry || tab.frameDocuments.get(entry.frame)!==entry.document ||
-       entry.actor!==this.actors.getStore() || !ws.origins.has(entry.document.origin) ||
-       URL.parse(entry.frame.url())?.origin!==entry.document.origin || !await frameAllowed(entry.frame,ws.origins))
-      fail('stale_ref');
-  }
-
-  async checkSemanticTarget(ws,tab,ref,entry,handle,kind) {
-    await this.checkFrameRef(ws,tab,ref,entry);
-    if(await handle.ownerFrame()!==(entry?.frame ?? tab.page.mainFrame())) fail('stale_ref');
-    const targetFrame=entry?.frame ?? tab.page.mainFrame();
-    if(!await targetFrame.evaluate(inspectDocument,{foregroundTarget:handle})) fail('target_obscured');
-    if(tab.strictLocator && !entry &&
-        !await targetFrame.evaluate(inspectDocument,{locator:tab.strictLocator,expectedNode:handle,origins:[...ws.origins]}))
-      fail('stale_ref');
-    const error=await handle.evaluate((node,kind)=>{
-      if(!node.isConnected) return 'stale_ref';
-      for(let el=node;el;el=el.assignedSlot || el.parentElement || el.getRootNode().host) {
-        if(el.matches('[inert],[aria-hidden="true" i],[data-open-browser-private]')) return 'stale_ref';
-      }
-      if(kind==='setChecked' && !(node.control ?? node).matches('input[type="checkbox"],input[type="radio"],[role="checkbox"],[role="switch"],[role="radio"]')) return 'invalid_actions';
-      if(node.localName==='label' && !['click','setChecked'].includes(kind)) return 'invalid_actions';
-      if(kind==='fill' && node.matches('input[type="password"]')) return 'credential_ref_required';
-    },kind);
-    if(error) fail(error);
+      text: observationText(ws, result.text, result.textWindowInfo) };
   }
 
   observationRequest(tab,ws,params,readOnly) {
@@ -970,86 +1120,103 @@ export class BrowserService {
 
   async observe(ws, tab, params = {}, readOnly = false) {
     const request=this.observationRequest(tab,ws,params,readOnly);
-    const {includeFrames,frameControls,frameOffsets,...options}=request;
+    const {includeFrames,frameControls,...options}=request;
     options.padding=Math.max(0,...Array.from(ws.credentials.values(),v=>v.length-1));
     requirePageOrigin(ws,tab);
     const documentId=tab.documentId,controlGeneration=ws.generation,frameRevision=tab.frameRevision;
-    const cacheable = !readOnly && !request.cursor && !request.name && !request.region && !request.locator &&
-      !request.includeFrames && !request.frameControls && request.limit === 180;
-    const revision = cacheable ? await this.observationRevision(tab) : null;
-    if (cacheable && revision !== null && tab.observationCache?.documentId === documentId &&
-        tab.observationCache.controlGeneration === controlGeneration && tab.observationCache.revision === revision) {
-      return { ...tab.observationCache.payload, observationId: randomUUID(), blockedRequests: blockedRequests(tab.page) };
-    }
     const check=()=>{
       this.requireControl(ws,controlGeneration);
       requirePageOrigin(ws,tab);
       if(tab.documentId!==documentId || ws.pages.get(tab.id)!==tab || tab.page.isClosed() ||
           (frameControls && tab.frameRevision!==frameRevision)) fail('stale_observation');
     };
-    const frameResult=frameControls ? await this.observeFrameControls(ws,tab,options,frameOffsets,readOnly,check) : null;
-    const frames=frameResult?.frames ?? (includeFrames ? await observeFrames(tab.page,ws.origins,(value,window)=>observationText(ws,value,window),options.padding) : undefined);
+    const nativeFrameResult = (frameControls || includeFrames)
+      ? await this.nativeAdapter.observeFrames(tab, [...ws.origins], {...options, frameControls}, tab.lastFrameObservation?.frames)
+      : null;
+    const frameResult = nativeFrameResult;
+    const frames = frameResult?.frames;
     if (readOnly) {
+      const publicFrames = frames?.map(({elements, frameId, documentId: frameDocumentId, ...frame}) =>
+        frameControls
+          ? {...frame, frameId, documentId: frameDocumentId, elements: (elements || []).map(({ref, ...element}) => element)}
+          : frame);
       const {text,details,match,foreground,next,textWindowInfo}=await this.readOnlyObserver(tab,[...ws.origins],options);
       check();
-      this.requireControl(ws, controlGeneration);
-      requirePageOrigin(ws, tab);
-      if (tab.documentId !== documentId || ws.pages.get(tab.id) !== tab || tab.page.isClosed()) fail('stale_observation');
       return { workspaceId: ws.id, pageId: tab.id, observationId: randomUUID(), documentId, controlGeneration, text:observationText(ws,text,textWindowInfo),
         elements:details.map(({role,name,options,...state})=>({role,name:redact(ws,name),...state})),
         ...(foreground && {foreground:{...foreground,name:redact(ws,foreground.name)}}), ...observationMatch(ws,match), ...this.continuation(tab,ws,true,request,next,frameResult?.next),
-        ...(frames && {frames}), blockedRequests: blockedRequests(tab.page) };
+        ...(publicFrames && {frames:publicFrames}), ...(documentStatus(tab) && {document:documentStatus(tab)}), blockedRequests: blockedRequests(tab.page) };
     }
-    let published=false;
-    const priorRefs = [...tab.refs.keys()];
-    const previousNodes = tab.observedNodes;
-    let snapshot,nodes,freshNodes,handles;
-    try {
-      snapshot=await tab.page.evaluateHandle(inspectDocument,{...options,previousNodes});
-      const {text,details,match,foreground,previousIndices,next,textWindowInfo}=await snapshot.evaluate(result=>result.summary);
-      nodes = await snapshot.getProperty('nodes');
-      if (previousNodes) freshNodes = await snapshot.getProperty('freshNodes');
-      handles = await (freshNodes ?? nodes).getProperties();
-      requirePageOrigin(ws, tab);
-      if (tab.documentId !== documentId || ws.mode !== 'agent' || ws.generation !== controlGeneration ||
-          ws.pages.get(tab.id) !== tab || tab.page.isClosed() || previousNodes !== tab.observedNodes) fail('stale_observation');
-
+    // Native CDP owns the semantic snapshot and reference registry for every
+    // actionable observation. Visual capture remains a separate permissioned
+    // CDP capability.
+    if (this.nativeAdapter?.observeControls && !frameControls && !includeFrames) {
+      const previous = tab.lastObservation?.documentId === documentId ? tab.lastObservation.elements : [];
+      const summary = await this.nativeAdapter.observeControls(tab, [...ws.origins], options, previous);
       check();
-      const nextRefs = new Map();
-      const elements = details.map(({role, name, options,...state}, index) => {
-        const existing = priorRefs[previousIndices?.[index]];
-        const ref = existing ?? randomUUID();
-        const element = existing ? tab.refs.get(existing) : handles.get(String(index))?.asElement();
-        if (!element || nextRefs.has(ref)) fail('stale_observation');
-        nextRefs.set(ref, element);
-        const choices = options?.map(option => ({value: redact(ws, option.value), label: redact(ws, option.label)}));
-        return { ref, role, name: redact(ws, name), ...state, ...(choices && { options: choices }) };
-      });
-      // Publish only after every target and the control generation are verified.
-      for (const [ref, handle] of tab.refs) {
-        if (!nextRefs.has(ref)) void handle.dispose().catch(() => {});
-      }
-      tab.refs=nextRefs;
-      tab.strictLocator=options.locator;
+      const elements = (summary.elements || []).map(({role, name, ref, options: choices, ...state}) => ({
+        ref, role, name: redact(ws, name), ...state,
+        ...(choices && {options: choices.map(option => ({value: redact(ws, option.value), label: redact(ws, option.label)}))}),
+      }));
+      tab.nativeElements = new Map(elements.map(element => [element.ref, element]));
+      tab.nativeRefActors = new Map(elements.filter(element => element.ref).map(element => [element.ref, this.actors.getStore()]));
       clearFrameRefs(tab);
-      if(frameResult) tab.frameRefs=frameResult.refs;
-      published=true;
-      tab.observedNodes = nodes;
-      nodes = undefined;
-      handles = undefined;
-      void previousNodes?.dispose().catch(() => {});
-      tab.lastObservation={observationId: randomUUID(), documentId,controlGeneration,text:observationText(ws,text,textWindowInfo),elements};
-      const result = {workspaceId:ws.id,pageId:tab.id,...tab.lastObservation,
-        ...(foreground && {foreground:{...foreground,name:redact(ws,foreground.name)}}), ...observationMatch(ws,match), ...this.continuation(tab,ws,false,request,next,frameResult?.next),
-        ...(frames && { frames }), blockedRequests: blockedRequests(tab.page) };
-      if (cacheable && revision !== null)
-        tab.observationCache = { documentId, controlGeneration, revision, payload: result };
-      return result;
-    } finally {
-      if(!published && frameResult) for(const {handle} of frameResult.refs.values()) void handle.dispose().catch(()=>{});
-      const release = [snapshot, nodes, freshNodes, ...(handles?.values() ?? [])].filter(Boolean);
-      await Promise.all(release.map(handle => handle.dispose().catch(() => {})));
+      tab.strictLocator = options.locator;
+      tab.lastObservation = {observationId: randomUUID(), documentId, controlGeneration,
+        text: observationText(ws, summary.text, summary.textWindowInfo), elements};
+      return {workspaceId: ws.id, pageId: tab.id, ...tab.lastObservation,
+        ...(summary.foreground && {foreground:{...summary.foreground,name:redact(ws,summary.foreground.name)}}),
+        ...observationMatch(ws, summary.match), ...this.continuation(tab, ws, false, request, summary.next),
+        ...(documentStatus(tab) && {document:documentStatus(tab)}), blockedRequests: blockedRequests(tab.page)};
     }
+    if (nativeFrameResult && !readOnly) {
+      // A frame observation still has a main-document scope. Keep the main
+      // document in the same native snapshot so callers do not lose its text
+      // and controls merely by asking for frame controls. This also gives
+      // actions a single generation and native ref registry for both scopes.
+      const previous = tab.lastObservation?.documentId === documentId ? tab.lastObservation.elements : [];
+      const mainSummary = await this.nativeAdapter.observeControls(tab, [...ws.origins], options, previous);
+      check();
+      const elements = (mainSummary.elements || []).map(({role, name, ref, options: choices, ...state}) => ({
+        ref, role, name: redact(ws, name), ...state,
+        ...(choices && {options: choices.map(option => ({value: redact(ws, option.value), label: redact(ws, option.label)}))}),
+      }));
+      const observedFrames = (nativeFrameResult.frames || []).map(frame => ({
+        ...frame,
+        elements: (frame.elements || []).map(({role, name, ref, options: choices, ...state}) => ({
+          ref, role, name: redact(ws, name), ...state,
+          ...(choices && {options: choices.map(option => ({value: redact(ws, option.value), label: redact(ws, option.label)}))}),
+        })),
+      }));
+      const publishedFrames = frameControls ? observedFrames : observedFrames.map(({frameId, documentId: frameDocumentId, elements, ...frame}) => frame);
+      // observeFrames populates the native frame registry. clearFrameRefs
+      // intentionally empties the current maps, so snapshot them before
+      // clearing the previous observation instead of restoring an empty map.
+      const frameNativeRefs = new Map(tab.nativeFrameRefs || []);
+      const frameNativeOrigins = new Map(tab.nativeFrameRefOrigins || []);
+      const frameNativePages = new Map(tab.nativeFramePages || []);
+      const frameNativeRefActors = new Map();
+      for (const frame of observedFrames) for (const element of frame.elements || []) if (element.ref) frameNativeRefActors.set(element.ref, this.actors.getStore());
+      const frameNativeDocumentGenerations = new Map(tab.nativeFrameDocumentGenerations || []);
+      tab.nativeElements = new Map(elements.map(element => [element.ref, element]));
+      clearFrameRefs(tab);
+      tab.nativeFrameRefs = frameNativeRefs || new Map();
+      tab.nativeFrameRefOrigins = frameNativeOrigins || new Map();
+      tab.nativeFramePages = frameNativePages;
+      tab.nativeFrameRefActors = frameNativeRefActors;
+      tab.nativeFrameDocumentGenerations = frameNativeDocumentGenerations;
+      tab.lastFrameObservation = {frames: observedFrames};
+      tab.strictLocator = options.locator;
+      tab.lastObservation = {observationId: randomUUID(), documentId, controlGeneration,
+        text: observationText(ws, mainSummary.text, mainSummary.textWindowInfo), elements};
+      return {workspaceId: ws.id, pageId: tab.id, ...tab.lastObservation,
+        ...(mainSummary.foreground && {foreground:{...mainSummary.foreground,name:redact(ws,mainSummary.foreground.name)}}),
+        ...observationMatch(ws, mainSummary.match),
+        ...(publishedFrames.length && {frames: publishedFrames}),
+        ...this.continuation(tab, ws, false, request, mainSummary.next, frameResult?.next),
+        ...(documentStatus(tab) && {document:documentStatus(tab)}), blockedRequests: blockedRequests(tab.page)};
+    }
+    fail('native_observation_required');
   }
 
   async observeAndAct(ws, params) {
@@ -1062,7 +1229,7 @@ export class BrowserService {
       { kind: 'observe', pageId: tab.id });
     const receipt = this.act(ws, { workspaceId: ws.id, pageId: tab.id, operationId,
       documentId: observation.documentId, controlGeneration: observation.controlGeneration,
-      actions, timeoutMs, observeAfter, observationOptions: observationScope(observeParams) });
+      actions, timeoutMs, observeAfter, observationOptions: observationScope(observeParams) }, observation);
     const op = ws.operations.get(operationId);
     return { observation, receipt:waitMs && op ? await this.waitReceipt(ws, op, waitMs) : receipt };
   }
@@ -1076,7 +1243,7 @@ export class BrowserService {
     return createHash('sha256').update(JSON.stringify(digest)).digest('hex');
   }
 
-  act(ws, params) {
+  act(ws, params, beforeObservation) {
     const { operationId, pageId, documentId, controlGeneration, actions, timeoutMs } = params;
     stringParam(operationId, 160);
     if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > limits.runTimeoutMs)) fail('invalid_params');
@@ -1147,7 +1314,7 @@ export class BrowserService {
     const op = { digest, receipt, cancel: false, controller: new AbortController(), kind: 'act', pageId, totalSteps: actions.length,
       deadline: Date.now() + budgetMs, budgetMs };
     const run = this.enqueue(ws, () => params[workflowOrigin] ? performWorkflow(this,ws,tab,params,op,fail) :
-      perform(this,ws,tab,params,op), op);
+      perform(this,ws,tab,params,op,{before:beforeObservation}), op);
     ws.operations.set(operationId, op);
     op.settled = run.catch(error => {
       if (['queued','running'].includes(receipt.state)) {
@@ -1222,6 +1389,7 @@ export class BrowserService {
       if (this.workspaces.has(ws.id)) await closeWorkspace(this, ws, 'service_shutdown');
     }));
     if (this.protocol) await this.protocol.then(session => session.detach()).catch(() => {});
+    await this.nativeAdapter?.close?.().catch(() => {});
     this.store.close();
   }
 }

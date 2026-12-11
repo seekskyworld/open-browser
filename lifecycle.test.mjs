@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import { once } from 'node:events';
-import { mkdtemp, rm, readFile } from 'node:fs/promises';
+import { EventEmitter, once } from 'node:events';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm, readFile, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -8,14 +9,62 @@ import { setImmediate as tick, setTimeout as sleep } from 'node:timers/promises'
 import test from 'node:test';
 import { launchBrowser } from './control.mjs';
 import { BrowserService } from './engine-service.mjs';
-import { ReceiptStore } from './receipt-store.mjs';
+import { ReceiptStore, durableOutcome } from './receipt-store.mjs';
+import { OutputStore } from './output-store.mjs';
+
+test('archived outputs remain accessible after a full page of recovery records', async t => {
+  const service = new BrowserService({newBrowserCDPSession:async()=>({detach:async()=>{}})}, {sharedContext:{}});
+  t.after(() => service.shutdown());
+  const root = await mkdtemp(path.join(tmpdir(),'ob-archived-outputs-'));
+  t.after(() => rm(root,{recursive:true, force:true}));
+  const workspaceId = randomUUID();
+  service.outputs = new OutputStore(root);
+  const source = path.join(root,'result');
+  await writeFile(source,'delivered result');
+  const registered = await service.outputs.publishFile(workspaceId,source,'registered.txt');
+  const unregistered = await service.outputs.publishFile(workspaceId,source,'unregistered.txt');
+  const outputId = registered.id;
+  for (let page = 0; page < 100; page++)
+    service.store.remember('owner',workspaceId,'page',String(page));
+  service.store.remember('owner',workspaceId,'output',outputId);
+  assert.deepEqual(await service.call('listOutputs',{workspaceId},'owner'), [registered]);
+  const read = await service.call('readOutput',{workspaceId,outputId},'owner');
+  assert.equal(Buffer.from(read.data,'base64').toString(),'delivered result');
+  await assert.rejects(service.call('readOutput',{workspaceId,outputId:unregistered.id},'owner'), {code:'workspace_not_found'});
+  await assert.rejects(service.call('listOutputs',{workspaceId},'other'), {code:'workspace_not_found'});
+});
+
+test('site verification records the affected page and ignores late responses after release', async t => {
+  const service = new BrowserService({newBrowserCDPSession:async()=>({detach:async()=>{}})}, {sharedContext:{}});
+  t.after(() => service.shutdown());
+  const {workspaceId} = await service.call('createWorkspace',{name:'Notification'},'owner');
+  const ws = service.workspaces.get(workspaceId);
+  const page = Object.assign(new EventEmitter(), {
+    isClosed:()=>false, url:()=>'https://example.test/', close:async()=>{},
+  });
+  const tab = service.register(ws,page);
+  const headers = {'cf-mitigated':'challenge'};
+  const response = {request:()=>({resourceType:()=>'document'}), allHeaders:async()=>headers, url:page.url, status:()=>403};
+  page.emit('response',response);
+  await tick();
+  const events = () => service.store.events('owner',workspaceId).events.filter(e=>e.kind==='security');
+  assert.deepEqual(events().map(e=>[e.pageId,e.state]), [[tab.id,'human_verification_required']]);
+  const pending = Promise.withResolvers();
+  page.emit('response',{...response, allHeaders:()=>pending.promise});
+  tab.unregister();
+  pending.resolve(headers);
+  await tick();
+  assert.equal(events().length,1);
+});
 
 test('persisted receipts recover dispatched and undispatched states, with bounded cursor queries', async t => {
   const directory = await mkdtemp(path.join(tmpdir(), 'open-browser-receipts-'));
   t.after(() => rm(directory,{recursive:true,force:true}));
   const db = path.join(directory, 'receipts.db');
   let store = new ReceiptStore(db);
-  const r = {operationId:'one',state:'running',phase:'dispatching',totalSteps:2,stepKind:'click',completedSteps:1,snapshot:'PRIVATE-PAGE',value:'PRIVATE-SECRET'};
+  const r = {operationId:'one',state:'running',phase:'dispatching',totalSteps:2,stepKind:'click',completedSteps:1,snapshot:'PRIVATE-PAGE',value:'PRIVATE-SECRET',
+    outcome:{after:{documentId:'document-1',verifiedAt:'2026-12-06T00:00:00.000Z',textChanged:true,
+      text:'safe result',changed:[{ref:'@save',role:'button',name:'Save',pressed:true}],added:[],removed:[]}}};
   store.save('owner','space','first',r,true);
   store.save('owner','space','second',{...r,operationId:'two'},false);
   store.close();
@@ -26,6 +75,8 @@ test('persisted receipts recover dispatched and undispatched states, with bounde
   assert.equal(store.get('owner','space','one').receipt.totalSteps, 2);
   assert.equal(store.get('owner','space','one').receipt.stepKind, 'click');
   assert.equal(store.get('owner','space','two').receipt.state, 'cancelled');
+  assert.deepEqual(store.get('owner','space','one').receipt.outcome.after.changed,
+    [{ref:'@save',role:'button',name:'Save',pressed:true}]);
   assert.equal(store.get('other','space','one'), null);
   assert.throws(() => store.save('owner','space','other',r), {code:'operation_id_conflict'});
   const first = store.list('owner','space',0,1);
@@ -34,6 +85,79 @@ test('persisted receipts recover dispatched and undispatched states, with bounde
   assert.doesNotMatch((await readFile(db)).toString(), /PRIVATE-/);
   store.clear('space');
   assert.deepEqual(store.events('owner','space').events,[]);
+});
+
+test('durable outcomes keep only bounded redacted post-action fields', () => {
+  const outcome = durableOutcome({after:{documentId:'doc',verifiedAt:'2026-12-06T00:00:00.000Z',textChanged:true,
+    text:'x'.repeat(5000),changed:Array.from({length:100},(_,i)=>({ref:'@'+i,role:'button',name:'Save '+i,value:'secret'})),
+    added:[],removed:[],credential:'PRIVATE'}});
+  assert.ok(outcome);
+  assert.ok(outcome.after.text.length <= 512);
+  assert.ok(outcome.after.changed.length <= 64);
+  assert.doesNotMatch(JSON.stringify(outcome),/PRIVATE|secret|credential|value/);
+  assert.ok(JSON.stringify(outcome).length <= 16384);
+});
+
+test('workspace history export pages both success and failure records without sensitive fields', () => {
+  const store = new ReceiptStore();
+  for (let index = 0; index < 3; index++) {
+    store.save('owner', 'history', `digest-${index}`, {
+      operationId: `operation-${index}`, pageId: `page-${index}`,
+      state: index === 1 ? 'failed' : 'completed', phase: index === 1 ? 'failed' : 'completed',
+      totalSteps: 1, stepKind: 'click', completedSteps: 1,
+      error: index === 1 ? 'navigation_failed' : undefined,
+      navigation: 'document_committed', value: 'PRIVATE-PASSWORD',
+      outcome: {after: {text: 'PRIVATE-PAGE-CONTENT', documentId: 'doc'}}
+    });
+    store.event('owner', 'history', 'custom', index === 1 ? 'failed' : 'completed',
+      `operation-${index}`, 1, {pageId: `page-${index}`, resourceId: 'safe-kind'});
+  }
+  const first = store.exportHistory('owner', 'history', {limit: 2, maxItems: 2});
+  assert.equal(first.operations.length, 2);
+  assert.equal(first.events.length, 2);
+  assert.equal(first.truncated, true);
+  assert.ok(first.nextOperationsCursor > 0);
+  assert.ok(first.nextEventsCursor > 0);
+  assert.ok(first.operations.some(item => item.state === 'completed'));
+  assert.ok(first.operations.some(item => item.state === 'failed'));
+  assert.equal(first.operations[0].outcome.after.text, undefined);
+  assert.doesNotMatch(JSON.stringify(first), /PRIVATE-PASSWORD|PRIVATE-PAGE-CONTENT/);
+  const second = store.exportHistory('owner', 'history', {
+    operationsAfter: first.nextOperationsCursor, eventsAfter: first.nextEventsCursor,
+    limit: 2, maxItems: 10,
+  });
+  assert.equal(second.operations.length, 1);
+  assert.equal(second.events.length, 4);
+  assert.equal(second.nextOperationsCursor, null);
+  assert.equal(second.nextEventsCursor, null);
+  assert.equal(second.truncated, false);
+  assert.deepEqual(store.exportHistory('other', 'history', {limit: 10}).operations, []);
+  assert.throws(() => store.exportHistory('owner', 'history', {limit: 101}), {code: 'invalid_params'});
+  store.close();
+});
+
+test('service export route adds bounded metadata and remains a read-only query', async t => {
+  const service = new BrowserService({newBrowserCDPSession:async()=>({detach:async()=>{}})}, {sharedContext:{}});
+  t.after(() => service.shutdown());
+  const {workspaceId} = await service.call('createWorkspace', {name:'History export'}, 'owner');
+  service.store.save('owner', workspaceId, 'digest', {
+    operationId:'history-operation', state:'completed', phase:'completed',
+    totalSteps:1, completedSteps:1,
+  });
+  service.store.save('owner', workspaceId, 'digest-2', {
+    operationId:'history-operation-2', state:'failed', phase:'failed',
+    totalSteps:1, completedSteps:0, error:'navigation_failed',
+  });
+  const result = await service.call('exportWorkspaceHistory', {
+    workspaceId, limit:1, maxItems:1,
+  }, 'owner');
+  assert.equal(result.schemaVersion, 1);
+  assert.equal(result.workspaceId, workspaceId);
+  assert.equal(result.retention.retentionDays, 7);
+  assert.deepEqual(result.range, {operationsAfter:0, eventsAfter:0, limit:1, maxItems:1});
+  assert.equal(result.operations[0].operationId, 'history-operation');
+  assert.equal(result.truncated, true);
+  assert.equal((await service.call('getWorkspace', {workspaceId}, 'owner')).workspaceId, workspaceId);
 });
 
 test('5000 scheduled operations execute FIFO on each workspace under a global cap', async t => {
@@ -90,7 +214,10 @@ test('100 real action, timeout, retry and handoff rounds preserve receipts and k
   const page=internal.pages.get(work.pageId).page;
   let expected=0, last;
   for(let n=0;n<100;n++) {
-    const snap=await call('observe',work);
+    // Native refs are scoped to the observing actor. The dispatched operation
+    // below intentionally runs as the delegate, so bind the observation to
+    // that same actor before issuing the action.
+    const snap=await call('observe',work,'delegate');
     const action=n%4===0?{kind:'wait',text:'never',timeoutMs:15}:
       {kind:'click',ref:snap.elements.find(el=>el.role==='button').ref};
     const params={...work,operationId:'race-'+n,documentId:snap.documentId,controlGeneration:snap.controlGeneration,actions:[action]};
@@ -163,12 +290,13 @@ test('a blocked page yields to another page and handoff waits for both lanes', a
 });
 
 test('5000 receipt-bearing commands remain pageable after the live operation cache evicts them', async t => {
-  const service = new BrowserService({newBrowserCDPSession: async () => ({detach:async()=>{}})}, {sharedContext:{}});
+  const nativeAdapter = {waitForCondition: async () => true, close: async () => {}};
+  const service = new BrowserService({newBrowserCDPSession: async () => ({detach:async()=>{}})}, {sharedContext:{}, nativeAdapter});
   t.after(() => service.shutdown());
   const ws = await service.call('createWorkspace',{name:'测试任务',allowedOrigins:['http://test.local']},'owner');
   const scope = service.workspaces.get(ws.workspaceId);
   const page = {url:()=> 'http://test.local/',isClosed:()=>false,evaluate:async()=> 'ready',close:async()=>{}};
-  scope.pages.set('target',{id:'target',page,title:'',documentId:'doc'});
+  scope.pages.set('target',{id:'target',page,title:'',documentId:'doc',unregister:()=>{}});
   const handle = {workspaceId:ws.workspaceId, pageId:'target', documentId:'doc',
     controlGeneration:scope.generation, actions:[{kind:'wait',text:'ready'}]};
   for(let base=0;base<5000;base+=100) {
@@ -192,12 +320,13 @@ test('5000 receipt-bearing commands remain pageable after the live operation cac
 });
 
 test('action run budgets cover queue wait and execution without changing idempotency', async t => {
-  const service = new BrowserService({newBrowserCDPSession: async () => ({detach:async()=>{}})}, {sharedContext:{}, concurrency:1});
+  const nativeAdapter = {waitForCondition: async () => false, close: async () => {}};
+  const service = new BrowserService({newBrowserCDPSession: async () => ({detach:async()=>{}})}, {sharedContext:{}, concurrency:1, nativeAdapter});
   t.after(() => service.shutdown());
   const wsView = await service.call('createWorkspace', { name: '测试任务', allowedOrigins:['http://budget.test']}, 'owner');
   const ws = service.workspaces.get(wsView.workspaceId);
   const page = {url:()=> 'http://budget.test/', isClosed:()=>false, evaluate:async()=> 'ready', close:async()=>{}};
-  const tab = {id:'budget-page', page, documentId:'budget-document', refs:new Map(), frameRefs:new Map()};
+  const tab = {id:'budget-page', page, documentId:'budget-document', unregister:()=>{}};
   ws.pages.set(tab.id, tab);
   const handle = {workspaceId:ws.id, pageId:tab.id, documentId:tab.documentId, controlGeneration:ws.generation};
   const operationId = 'budget-operation';
@@ -211,13 +340,34 @@ test('action run budgets cover queue wait and execution without changing idempot
     actions:[{kind:'wait', text:'never', timeoutMs:1000}]}, 'owner'), receipt);
   await assert.rejects(service.call('act', {...handle, operationId, timeoutMs:26,
     actions:[{kind:'wait', text:'never', timeoutMs:1000}]}, 'owner'), {code:'operation_id_conflict'});
+
+  const barrier = Promise.withResolvers();
+  const blocking = service.enqueue(ws,() => barrier.promise,{kind:'observe',pageId:tab.id});
+  try {
+    const params = {...handle,operationId:'cancel-queued',actions:[{kind:'wait',text:'ready'}]};
+    assert.equal((await service.call('act',params,'owner')).state,'queued');
+    const receipt = await service.call('cancelOperation',params,'owner');
+    assert.equal(receipt.state,'cancelled');
+    assert.equal(receipt.phase,'cancelled');
+    const saved = service.store.get('owner',ws.id,params.operationId).receipt;
+    assert.equal(saved.state,receipt.state);
+    assert.equal(saved.phase,receipt.phase);
+  } finally {
+    barrier.resolve();
+    await blocking;
+    await ws.tail;
+  }
 });
 
 test('idle expiry preserves credential requests and unresolved submissions until the affected page is released', async t => {
-  const { EventEmitter } = await import('node:events');
   t.mock.timers.enable({ apis:['setInterval'] });
+  const nativeAdapter = {
+    targetState: async () => ({code:null}),
+    nativeAction: async () => { throw new Error('Lost action acknowledgement'); },
+    close: async () => {},
+  };
   const service = new BrowserService({newBrowserCDPSession:async()=>({detach:async()=>{}})},
-    {sharedContext:{},idleTimeoutMs:1000});
+    {sharedContext:{},idleTimeoutMs:1000,nativeAdapter});
   t.after(() => service.shutdown());
   const call = (method, params) => service.call(method, params, 'owner');
 
@@ -226,15 +376,12 @@ test('idle expiry preserves credential requests and unresolved submissions until
     const ws = service.workspaces.get(created.workspaceId);
     const page = new EventEmitter();
     let closed = false;
-    const frame = {evaluate:async (_inspect, {foregroundTarget})=>{
-      assert.equal(foregroundTarget, tab.refs.get('input'));
-      return true; // The fixture represents one visible form with no modal.
-    }};
+    const frame = {};
     Object.assign(page, {mainFrame:()=>frame, url:()=> 'http://example.test/form', isClosed:()=>closed,
       close:async()=>{closed=true; page.emit('close');}});
     const tab = service.register(ws,page);
-    tab.refs.set('input', {ownerFrame:async()=>frame, evaluate:async()=>false, isVisible:async()=>true, isEditable:async()=>true,
-      fill:async()=>{throw new Error('Lost action acknowledgement');}, dispose:async()=>{}});
+    tab.targetId = 'native-' + ws.id;
+    tab.nativeRefs = new Map([['input', 1]]);
     return {ws,tab,params:{workspaceId:ws.id,pageId:tab.id,controlGeneration:ws.generation,documentId:tab.documentId}};
   }
 
@@ -259,6 +406,7 @@ test('idle expiry preserves credential requests and unresolved submissions until
     }
     t.mock.timers.tick(1000);
     await tick();
+    await sleep(25);
   }
   await expire();
   assert.equal(service.workspaces.has(idle.ws.id),false);
@@ -291,11 +439,13 @@ test('a lost response after a real click stays unknown and redelivery does not r
   const workspace = service.workspaces.get(workspaceId);
   const tab = workspace.pages.get(page.pageId);
   const ref = view.elements.find(el => el.name === 'Confirm').ref;
-  const button = tab.refs.get(ref);
-  const click = button.click.bind(button);
-  button.click = async options => {
-    await click(options);
-    if (!options.trial) throw Error('lost driver acknowledgement');
+  // Native-only actions dispatch through the CDP adapter and keep no legacy
+  // locator handle in `tab.refs`. Make the real native click succeed, then
+  // lose its acknowledgement to exercise the durable outcome-unknown path.
+  const nativeAction = service.nativeAdapter.nativeAction.bind(service.nativeAdapter);
+  service.nativeAdapter.nativeAction = async (...args) => {
+    await nativeAction(...args);
+    throw Error('lost driver acknowledgement');
   };
   const params = {...page, documentId:view.documentId, controlGeneration:view.controlGeneration,
     operationId:'confirm-once',actions:[{kind:'click',ref}]};
@@ -305,7 +455,7 @@ test('a lost response after a real click stays unknown and redelivery does not r
   assert.equal(receipt.state,'outcome_unknown');
   assert.equal(receipt.error,'inspect_before_retry');
   assert.deepEqual(await call('act',params),receipt);
-  assert.equal(await tab.page.locator('output').textContent(),'1');
+  assert.equal(await tab.nativePage.evaluate("document.querySelector('output').textContent"), '1');
 });
 
 test('handoff commits ownership when the selected page closes, focus fails or the extension restarts', async t => {
@@ -315,7 +465,12 @@ test('handoff commits ownership when the selected page closes, focus fails or th
   const {workspaceId} = await service.call('createWorkspace', { name: '测试任务' }, 'owner');
   const ws = service.workspaces.get(workspaceId);
   const page = await ws.context.newPage();
-  const tab = [...ws.pages.values()].find(item => item.page === page);
+  let tab;
+  for (let attempt = 0; attempt < 40 && !tab; attempt++) {
+    tab = [...ws.pages.values()].find(item => item.page === page);
+    if (!tab) await sleep(25);
+  }
+  assert.ok(tab, 'native page registration should follow the context page event');
   page.bringToFront = async () => { throw new Error('focus unavailable'); };
   service.groupTab = async () => { throw new Error('worker unavailable'); };
   assert.equal((await service.handOff(ws, tab.id)).mode, 'human');

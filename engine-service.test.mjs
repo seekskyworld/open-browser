@@ -6,6 +6,106 @@ import test from 'node:test';
 import { launchBrowser } from './control.mjs';
 import { BrowserService } from './engine-service.mjs';
 
+test('service exposes bounded redacted native console entries', async t => {
+  const server = createServer((request, response) => {
+    response.writeHead(200, {'content-type': 'text/html; charset=utf-8'});
+    response.end('<script>console.warn("native-console", "token=do-not-leak")</script><main>ready</main>');
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  const browser = await launchBrowser({headless:true});
+  const service = new BrowserService(browser);
+  t.after(async () => {
+    await service.shutdown();
+    await browser.close();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  });
+  const {workspaceId} = await service.call('createWorkspace', {name:'console diagnostics', allowedOrigins:[origin]}, 'console-test');
+  const page = await service.call('openPage', {workspaceId, url:origin}, 'console-test');
+  let result;
+  for (let attempt = 0; attempt < 40; attempt++) {
+    result = await service.call('listConsole', page, 'console-test');
+    if (result.entries.length) break;
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  assert.equal(result.documentId.length > 0, true);
+  assert.equal(result.entries.length, 1);
+  assert.equal(result.entries[0].type, 'warning');
+  assert.match(result.entries[0].text, /native-console/);
+  assert.doesNotMatch(JSON.stringify(result), /do-not-leak/);
+  assert.equal(result.nextCursor, null);
+  await assert.rejects(service.call('listConsole', page, 'other-client'), {code: 'workspace_not_found'});
+});
+
+test('service keeps console entries tied to allowed frame origins and reports uncaught exceptions', async t => {
+  const foreign = createServer((request, response) => {
+    response.writeHead(200, {'content-type': 'text/html; charset=utf-8'});
+    response.end('<script>console.log("foreign-console");setTimeout(()=>{throw new Error("foreign-exception")},20)</script>');
+  });
+  foreign.listen(0, '127.0.0.1');
+  await once(foreign, 'listening');
+  const foreignOrigin = 'http://127.0.0.1:' + foreign.address().port;
+  const main = createServer((request, response) => {
+    response.writeHead(200, {'content-type': 'text/html; charset=utf-8'});
+    response.end(`<script>console.log("main-console");setTimeout(()=>{throw new Error("main-exception")},20)</script><iframe src="${foreignOrigin}/frame"></iframe>`);
+  });
+  main.listen(0, '127.0.0.1');
+  await once(main, 'listening');
+  const origin = 'http://127.0.0.1:' + main.address().port;
+  const browser = await launchBrowser({headless:true});
+  const service = new BrowserService(browser);
+  t.after(async () => {
+    await service.shutdown();
+    await browser.close();
+    main.closeAllConnections();
+    foreign.closeAllConnections();
+    await Promise.all([new Promise(resolve => main.close(resolve)), new Promise(resolve => foreign.close(resolve))]);
+  });
+  const {workspaceId} = await service.call('createWorkspace', {
+    name:'console frame policy', allowedOrigins:[origin], networkMode:'browser',
+  }, 'console-frame-test');
+  const page = await service.call('openPage', {workspaceId, url:origin}, 'console-frame-test');
+  let result;
+  for (let attempt = 0; attempt < 80; attempt++) {
+    result = await service.call('listConsole', page, 'console-frame-test');
+    if (result.entries.some(entry => entry.text.includes('main-exception'))) break;
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  assert.ok(result.entries.some(entry => entry.text.includes('main-console')));
+  assert.ok(result.entries.some(entry => entry.text.includes('main-exception')));
+  assert.ok(result.entries.every(entry => new URL(entry.location.url).origin === origin));
+  assert.equal(result.entries.some(entry => entry.text.includes('foreign-console')), false);
+  assert.equal(result.entries.some(entry => entry.text.includes('foreign-exception')), false);
+  assert.ok(result.entries.some(entry => entry.type === 'error'));
+});
+
+test('delayed console attach is detached when a page closes before registration', async t => {
+  let releaseAttach;
+  let detached = 0;
+  const adapter = {
+    attachConsole: async () => {
+      await new Promise(resolve => { releaseAttach = resolve; });
+      return async () => { detached++; };
+    },
+  };
+  const service = new BrowserService({}, {nativeAdapter: adapter});
+  t.after(() => service.shutdown());
+  const origin = 'https://console-close.test';
+  let closed = false;
+  const page = {targetId:'target', url:() => origin, isClosed:() => closed};
+  const tab = {id:'page', targetId:'target', page, consoleEntries:[], consoleSequence:0};
+  const ws = {id:'workspace', owner:'owner', mode:'agent', origins:new Set([origin]), pages:new Map([['page', tab]])};
+  const attaching = service.attachConsole(ws, tab);
+  tab.consoleClosing = true;
+  closed = true;
+  releaseAttach();
+  await attaching;
+  assert.equal(detached, 1);
+  assert.equal(tab.consoleDetach, undefined);
+});
+
 test('two visible background workspaces leave the foreground editor focused', {
   skip: process.env.OPEN_BROWSER_HEADED_TESTS !== '1',
 }, async t => {
@@ -29,7 +129,7 @@ test('two visible background workspaces leave the foreground editor focused', {
   const personal = await browser.newContext();
   const editor = await personal.newPage();
   const probe = await personal.newCDPSession(editor);
-  // Playwright normally emulates focus. Observe the renderer's real state.
+  // Observe the renderer's real focus state.
   await probe.send('Emulation.setFocusEmulationEnabled', { enabled: false });
   await editor.setContent('<textarea id="draft">private draft</textarea>');
   await editor.bringToFront();
@@ -347,13 +447,12 @@ test('desktop frames and queued input are scoped to the current document and han
 });
 
 test('shared Chromium profile keeps workspace targets, origins and lifetimes separate', async t => {
-  const { chromium } = await import('playwright-core');
-  const { engineExecutable } = await import('./runtime.mjs');
+  const { launchChromiumShell } = await import('./chromium-shell.mjs');
   const { mkdtemp, rm } = await import('node:fs/promises');
   const { tmpdir } = await import('node:os');
   const { join } = await import('node:path');
   const dir = await mkdtemp(join(tmpdir(), 'open-browser-shared-test-'));
-  const context = await chromium.launchPersistentContext(dir, { executablePath: await engineExecutable(),
+  const context = await launchChromiumShell({ profileDir: dir,
     headless: process.env.OPEN_BROWSER_HEADED_TESTS !== '1' });
   const groups = new Map();
   const events = [];

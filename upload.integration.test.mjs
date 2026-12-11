@@ -29,7 +29,7 @@ test('file grants bind exact bytes to their workspace, document and origin', asy
       }
       const ga=await grant(a.page,oa,[0,255,4]);
       // Exercise the packaged extension page for the second grant. Only the
-      // human file picker uses Playwright here; the agent uses the Skill CLI.
+      // The packaged extension exercises the native file-picker bridge here.
       const panel=await service.sharedContext.newPage();
       let gb;
       try {
