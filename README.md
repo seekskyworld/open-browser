@@ -41,6 +41,10 @@ node --test service.integration.test.mjs
 
 To open the stable desktop browser, run `npm start`. Use `npm run start:dev` for an isolated development build with separate state, PID, socket, receipts and macOS app identity. The first macOS desktop build requires Xcode command line tools and a Developer ID Application certificate. If you already have a build, open `dist/open-browser.app`. For public GitHub DMG and ZIP releases, set a notarytool profile or CI credentials and run `npm run build:release-macos:arm64` or `npm run build:release-macos:x64`, then run `npm run release:verify-macos`. Windows and Linux support running from source and x64 portable builds. For a headless service, run `node service.mjs --headless`. [Platform prerequisites and packaging](Docs/desktop-packages.md)
 
+Packaged Chromium uses the native CDP control plane for every browser operation. It connects directly through `DevToolsActivePort`, and the native driver owns semantic observation, form actions, visual capture and input, target recovery and lifecycle events. `native-browser-host.mjs` starts Chromium and owns the protocol session directly.
+
+Pages implemented as a pure Canvas need a page-owned `globalThis.__openBrowserCanvasSnapshot` bridge for semantic nodes and messages. Without that bridge, Open Browser reports the DOM fallback when supported markup exists, or an explicit unsupported status with permissioned screenshots and visual input.
+
 ## Try a handoff
 
 1. Use the CLI or SDK to open a local test page that requires a credential. The task appears in the browser's native Agent group and in the new-tab console.
@@ -56,7 +60,7 @@ To open the stable desktop browser, run `npm start`. Use `npm run start:dev` for
 
 ## SDK, CLI and MCP
 
-The CLI and MCP server use the same SDK to call the local API. The service drives Chromium through Playwright Core and shares page state, permissions and operation receipts across clients.
+The CLI and MCP server use the same SDK to call the local API. Native CDP owns the observation, input, page lifecycle and operation receipt path for both clients.
 Every new workspace must include a clear `name` task label. The label appears in the Agent console, native sidebar and browser tab group.
 
 The scoped npm package exposes the same implementation through separate entry points. Install it with `npm install @seekskyworld/open-browser`. Run `open-browser` for CLI calls, configure `open-browser-mcp` as an MCP stdio server, or run `open-browser-mcp-http` for an authenticated loopback MCP endpoint. JavaScript clients can import `OpenBrowserClient` from `@seekskyworld/open-browser`.

@@ -4,7 +4,7 @@
 
 - **macOS.** Download the DMG for Apple Silicon (arm64) or Intel (x64), open it, and drag the app to Applications. Launch `open-browser.app`.
 - **Windows x64.** Extract the entire `open-browser-win32-x64.zip` archive and run `open-browser.cmd`. To create a desktop shortcut, run `powershell -NoProfile -ExecutionPolicy Bypass -File .\create-shortcut.ps1` in the extracted directory.
-- **Linux x64.** Extract `open-browser-linux-x64.tar.gz` and run `./open-browser` from a graphical desktop session. For a menu entry, run `./node/bin/node install-menu-entry.mjs`. Install the system libraries required by Chromium. Ubuntu build environments can use `node node_modules/playwright-core/cli.js install-deps chromium`.
+- **Linux x64.** Extract `open-browser-linux-x64.tar.gz` and run `./open-browser` from a graphical desktop session. For a menu entry, run `./node/bin/node install-menu-entry.mjs`. Install the system libraries required by Chromium with the package manager for the target distribution.
 
 Both portable packages contain Node, Chromium, the extension and the local service. Recreate the shortcut or menu entry if you move the extracted directory. The portable package includes the Chinese instructions as `README.zh-CN.md`.
 

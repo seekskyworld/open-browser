@@ -41,6 +41,10 @@ node --test service.integration.test.mjs
 
 **打开稳定桌面浏览器**，运行 `npm start`。开发构建使用 `npm run start:dev`，它会隔离开发状态目录、PID、socket、回执和 macOS 应用标识。macOS 首次启动会构建签名应用，需要 Xcode 命令行工具和 Developer ID Application 证书。公开发布 GitHub DMG 和 ZIP 时，配置 notarytool 钥匙串配置或 CI 凭据，运行 `npm run build:release-macos:arm64` 或 `npm run build:release-macos:x64`，再运行 `npm run release:verify-macos`。Windows、Linux 支持从源码启动和 x64 便携包。仅需无头服务时运行 `node service.mjs --headless`。[各平台构建、系统依赖与校验](Docs/跨平台试用与发行.md)
 
+正式打包的 Chromium 的所有浏览器操作都使用原生 CDP 控制面。它通过 `DevToolsActivePort` 直接连接 Chromium，原生驱动负责语义观察、表单动作、视觉截图与输入、target 恢复和生命周期事件。`native-browser-host.mjs` 直接启动 Chromium 并管理协议会话。
+
+纯 Canvas 页面需要页面提供 `globalThis.__openBrowserCanvasSnapshot` 才能返回节点和消息的结构化语义。没有该桥接时，存在支持标记的页面会返回 DOM 语义，纯 Canvas 页面会明确报告不支持，并可使用获得权限后的截图和视觉输入。
+
 本地生成可安装的 macOS 默认包可运行 `npm run package:macos`，它会同时生成 `.app`、ZIP 和带 `Applications` 快捷方式的 DMG。只需要 DMG 时运行 `npm run package:macos:dmg`。Windows、Linux 包分别使用 `npm run package:windows:x64` 和 `npm run package:linux:x64`。
 
 ## 试一次人工接管
@@ -58,7 +62,7 @@ node --test service.integration.test.mjs
 
 ## SDK、CLI 与 MCP
 
-CLI 和 MCP 都通过同一个 SDK 调用本机 API。服务端使用 Playwright Core 驱动专用 Chromium，并在各入口之间共享页面、权限和操作回执。
+CLI 和 MCP 都通过同一个 SDK 调用本机 API。原生 CDP 为两个入口统一负责观察、输入、页面生命周期和操作回执。
 每个新工作区都必须填写清晰的 `name` 任务名称，该名称会显示在 Agent 控制台、原生侧栏和浏览器标签组中。
 
 Scoped npm 包提供同一套实现的多个入口。运行 `npm install @seekskyworld/open-browser` 后，使用 `open-browser` 调用 CLI，使用 `open-browser-mcp` 配置 MCP stdio 服务，或使用 `open-browser-mcp-http` 启动经过 Bearer 认证的本机回环 MCP 地址。JavaScript 客户端可以从 `@seekskyworld/open-browser` 导入 `OpenBrowserClient`。

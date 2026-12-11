@@ -2,7 +2,7 @@
 
 ## 开源范围
 
-open-browser 的项目源码、扩展、桌面宿主、构建脚本和测试均在仓库中。项目使用 Apache License 2.0。Playwright Core、MCP SDK、pngjs、Chromium 和 Node.js 按各自许可证和第三方声明分发，详见 [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES.md)。
+open-browser 的项目源码、扩展、桌面宿主、构建脚本和测试均在仓库中。项目使用 Apache License 2.0。MCP SDK、pngjs、Chromium 和 Node.js 按各自许可证和第三方声明分发，详见 [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES.md)。浏览器控制使用仓库内的 Native CDP 实现。
 
 ## 数据边界
 
@@ -18,7 +18,7 @@ open-browser 的项目源码、扩展、桌面宿主、构建脚本和测试均�
 
 严格模式会限制工作区页面的来源、WebSocket、工作线程和脚本弹窗。`open` 快捷入口保留 Chromium 的正常页面网络，以保证跨来源样式、字体和脚本正常工作，但观察和动作仍绑定到目标工作区与目标来源。
 
-Chromium 自身可能在启动阶段访问其内置服务。当前 macOS 审计曾观察到 `clients2.google.com` 和 `www.google.com` 请求，以及由系统代理产生的 `127.0.0.1:7897` 连接。这些连接来自 Chromium 或本机网络配置，open-browser 不向这些目标发送页面观察结果、凭据、操作回执或截图。若需要完全离线运行，请在操作系统或容器网络层阻断外部连接，并使用本机回环测试站验证功能。
+Chromium 自身可能在启动阶段访问其内置服务（例如 `clients2.google.com`、`www.google.com`），在启用系统代理时也可能产生本机代理连接。这些连接来自 Chromium 或本机网络配置，open-browser 不向这些目标发送页面观察结果、凭据、操作回执或截图。若需要完全离线运行，请在操作系统或容器网络层阻断外部连接，并使用本机回环测试站验证功能。
 
 托管模式属于可选部署方式。启用后，协调器只转发经过认证的控制请求和状态元数据，页面正文只在明确的 `observe` 调用中返回给已授权租户，协调器不保存 Cookie、截图、凭据或页面正文。
 

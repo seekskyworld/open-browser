@@ -11,8 +11,8 @@ flowchart LR
   SDK --> API[本机 API]
   API --> ACL[认证与工作区授权]
   ACL --> Engine[工作区与操作调度]
-  Engine --> Driver[Playwright Core]
-  Driver --> Chromium[项目专用 Chromium]
+  Engine --> Native[Native CDP driver]
+  Native --> Chromium[项目专用 Chromium]
   Human[用户] --> Host[扩展或 macOS 宿主]
   Host -->|受信 IPC| Engine
   Engine --> Journal[(本地 SQLite 回执与事件)]
@@ -25,7 +25,7 @@ flowchart LR
 | CLI、SDK、MCP | 解析调用、连接本机 API、统一错误和回执格式 |
 | 本机服务 | 认证调用方，维护工作区和页面状态，执行权限检查、调度、幂等和恢复 |
 | 工作区 | 绑定 Agent 名称、任务名、资料、站点来源、页面和控制代次 |
-| Playwright Core | 执行页面观察、定位、等待、输入、下载和弹窗处理 |
+| Native CDP driver | 唯一生产控制路径，负责 target/session 生命周期、Accessibility Tree、观察、动作、等待、截图、下载、弹窗和恢复 |
 | Chromium 扩展 | 管理标签组、标签操作入口、新标签页控制台和人工接管按钮 |
 | macOS 宿主 | 提供原生窗口、前景悬浮栏、资料隔离和受信控制通道 |
 | 回执存储 | 保存脱敏操作回执、事件游标和交付物索引，默认保留七天 |
@@ -42,6 +42,8 @@ flowchart LR
 
 Agent 按 `observe → act → getOperation → observe` 推进任务。每个写操作带唯一 `operationId`，相同请求返回原回执，参数不同返回冲突。服务重启会把进行中的回执标记为待核实，调用方需要先核对网站结果再决定是否继续。
 
+原生控制通过 `DevToolsActivePort` 建立浏览器级 CDP 多路复用连接，再为每个 target 建立独立 session。页面导航、renderer 替换、人工接管和服务重启都会使旧观察代次失效，必须重新 `reattachPage` 和 `observe`。`observeAndAct` 的原生等待使用有界轮询，超时返回确定结果。target 被遮挡时回执包含目标边界、遮挡元素、弹窗归属和下一步诊断信息。
+
 任务完成时调用 `finishWorkspace`。服务等待在途操作收束，撤销任务标签组，关闭临时页，并把用户选中的结果页保留为普通标签。下载交付物留在本机资料目录，Agent 通过分块 `readOutput` 读取。
 
 ## 隐私边界
@@ -54,5 +56,6 @@ Agent 按 `observe → act → getOperation → observe` 推进任务。每个�
 - 页面观察 [page-observation.mjs](../page-observation.mjs)
 - 权限注册 [access-registry.mjs](../access-registry.mjs)
 - 扩展宿主 [chromium-host.mjs](../chromium-host.mjs)、[browser-extension/worker.js](../browser-extension/worker.js)
+- 原生 CDP 主机 [native-browser-host.mjs](../native-browser-host.mjs)、驱动 [native-cdp-driver.mjs](../native-cdp-driver.mjs)、适配器 [native-cdp-adapter.mjs](../native-cdp-adapter.mjs)
 - API 类型 [open-browser-api.d.ts](open-browser-api.d.ts)
 - 发行与平台 [跨平台试用与发行](跨平台试用与发行.md)
