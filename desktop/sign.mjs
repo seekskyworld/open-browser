@@ -1,18 +1,32 @@
 import { t } from "../i18n.mjs";
 import { execFileSync } from 'node:child_process';
+import { closeSync, openSync, readSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 const entitlements = process.env.OPEN_BROWSER_MACOS_ENTITLEMENTS ||
   fileURLToPath(new URL('./macos-entitlements.plist', import.meta.url));
 
-function nestedCodePaths(bundle) {
-  const files = execFileSync('/usr/bin/find', [bundle, '-type', 'f', '-print0']);
+// Mach-O and fat binaries can have either byte order and 32- or 64-bit headers.
+const machHeaders = new Set([0xfeedface, 0xcefaedfe, 0xfeedfacf, 0xcffaedfe]);
+const fatHeaders = new Set([0xcafebabe, 0xbebafeca, 0xcafebabf, 0xbfbafeca]);
+
+export function nestedCodePaths(bundle) {
+  const files = execFileSync('/usr/bin/find', [bundle, '-type', 'f', '-print0'], { maxBuffer: Infinity });
   const candidates = files.toString('utf8').split('\0').filter(Boolean);
+  const header = Buffer.alloc(4);
   const machO = candidates.filter(file => {
+    let fd;
     try {
-      return execFileSync('/usr/bin/file', ['-b', file], { encoding: 'utf8' }).includes('Mach-O');
+      fd = openSync(file, 'r');
+      if (readSync(fd, header, 0, 4, 0) !== 4) return false;
+      const magic = header.readUInt32BE();
+      if (machHeaders.has(magic)) return true;
+      // A Java class, for example, shares the magic of a universal binary.
+      return fatHeaders.has(magic) && execFileSync('/usr/bin/file', ['-b', file], { encoding: 'utf8' }).includes('Mach-O');
     } catch {
       return false;
+    } finally {
+      if (fd !== undefined) closeSync(fd);
     }
   });
   const bundles = new Set();

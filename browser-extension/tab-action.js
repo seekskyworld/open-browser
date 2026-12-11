@@ -87,7 +87,11 @@ async function syncTabActions(byId, slots) {
       if (!current || current.targetId !== previous.targetId) return;
       const state = byId.get(current.workspaceId);
       const pageIds = state?.pageIds || state?.pages?.map(p => typeof p === 'string' ? p : p.pageId);
-      if (!state || (pageIds && !pageIds.includes(current.pageId))) return writeAction(current.tabId, null);
+      // The service can publish an intermediate snapshot while a workspace is
+      // being rebound after a panel reload. Preserve the binding until an
+      // explicit release or page close confirms that it is gone.
+      if (!state) return;
+      if (pageIds && !pageIds.includes(current.pageId)) return writeAction(current.tabId, null);
       const working = ['running', 'queued'].includes(state.phase);
       const running = state.running?.find(job => job.pageId === current.pageId);
       const phase = running ? (running.phase || 'running') : working && current.pageId !== state.currentPageId ? 'idle' : state.phase;

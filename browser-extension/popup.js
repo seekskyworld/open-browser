@@ -121,13 +121,10 @@ function clearDiagnostic() {
 el('diagnostic-export-button').onclick = () => perform(async () => {
   clearDiagnostic();
   const workspaceId = selected;
-  const [operations, events] = await Promise.all([
-    call('listOperations', {workspaceId, after: 0, limit: 100}),
-    call('listEvents', {workspaceId, after: 0, limit: 100}),
-  ]);
-  const text = JSON.stringify({ version: 1, workspaceId, exportedAt: new Date().toISOString(),
-    operations: (operations.operations || []).filter(item => item.error || ['failed', 'outcome_unknown', 'cancelled'].includes(item.state)),
-    events: events.events || [] }, null, 2) + '\n';
+  const history = await call('exportWorkspaceHistory', {workspaceId, limit: 100, maxItems: 1000});
+  const text = JSON.stringify({ ...history,
+    operations: (history.operations || []).filter(item => item.error || ['failed', 'outcome_unknown', 'cancelled'].includes(item.state)),
+  }, null, 2) + '\n';
   const link = el('diagnostic-export');
   link.href = URL.createObjectURL(new Blob([text], {type:'application/json'}));
   link.hidden = false;
@@ -183,6 +180,22 @@ async function sync() {
         selected = mapping.workspaceId;
         selectedTab = mapping.pageId;
         clearToken();
+      }
+      if (!contextTab) {
+        // The durable page index is written before the action badge record. A
+        // popup reload can therefore observe the index during that short
+        // window. Use it to keep the selected tab in its workspace instead of
+        // showing the ordinary-tab adoption screen.
+        const slots = await chrome.storage.session.get(null);
+        const indexed = Object.entries(slots).find(([name, value]) =>
+          name.startsWith('page:') && value?.tabId === popupTabId);
+        if (indexed) {
+          const [, workspaceId, pageId] = indexed[0].split(':');
+          contextTab = true;
+          selected = workspaceId;
+          selectedTab = pageId;
+          clearToken();
+        }
       }
     }
     el('adoption').hidden = true;

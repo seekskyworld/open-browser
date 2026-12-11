@@ -22,6 +22,8 @@
     self.service.currentDirectoryURL = app;
     NSMutableDictionary *environment = [NSProcessInfo.processInfo.environment mutableCopy];
     environment[@"OPEN_BROWSER_SYSTEM_LOCALE"] = NSBundle.mainBundle.preferredLocalizations.firstObject ?: @"en";
+    environment[@"OPEN_BROWSER_NATIVE_CDP"] = @"1";
+    environment[@"OPEN_BROWSER_NATIVE_LIFECYCLE"] = @"1";
     self.service.environment = environment;
     self.service.executableURL = [resources URLByAppendingPathComponent:@"node/bin/node"];
     self.service.arguments = @[[app URLByAppendingPathComponent:@"service.mjs"].path, @"--chromium", @"--desktop-bar"];

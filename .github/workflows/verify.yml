@@ -24,8 +24,6 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run check:i18n
-      - if: runner.os == 'Linux'
-        run: node node_modules/playwright-core/cli.js install-deps chromium
       - run: npm run browser:install
       - if: runner.os == 'Linux'
         run: |

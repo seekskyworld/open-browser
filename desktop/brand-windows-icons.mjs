@@ -22,7 +22,8 @@ export async function brandWindowsIcons(engine) {
   }
 }
 
-// Publish a branded sibling of Playwright's cache without modifying its downloads.
+// Publish a branded sibling of the downloaded Chromium build without mutating
+// the source archive or its install records.
 // Only fully written directories are visible to concurrent or repeat installs.
 export async function installWindowsIcons(executable) {
   const source = path.dirname(executable);

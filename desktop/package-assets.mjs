@@ -1,8 +1,22 @@
+import { createHash } from 'node:crypto';
+import { createReadStream } from 'node:fs';
 import { copyFile, cp, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const root = fileURLToPath(new URL('../', import.meta.url));
+
+export async function fileSha256(file) {
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(file, { highWaterMark: 256 * 1024 })) hash.update(chunk);
+  return hash.digest('hex');
+}
+
+export async function writeChecksum(file) {
+  const digest = await fileSha256(file);
+  await writeFile(file + '.sha256', digest + '  ' + path.basename(file) + '\n');
+  return digest;
+}
 
 export async function copyApplication(app) {
   await mkdir(app, { recursive: true });

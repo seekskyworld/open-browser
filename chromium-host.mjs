@@ -9,6 +9,7 @@ import { extensionWorkspace } from './workspace-state.mjs';
 
 export const extensionId = 'ehmdmliolflappfnmopemgojhbiilmpl';
 const workerUrl = 'chrome-extension://' + extensionId + '/worker.js';
+const cockpitUrl = 'chrome-extension://' + extensionId + '/newtab.html';
 const isHost = worker => worker.url() === workerUrl;
 const WORKER_EVAL_TIMEOUT_MS = 5000;
 
@@ -69,6 +70,15 @@ export async function chromiumHost(context) {
   }
   const updateLanguage = (host, settings) => evaluateWorker(host, value => globalThis.openBrowserSetLocale(value), settings);
   await updateLanguage(initial, interfaceLanguage());
+  const routeCockpit = async page => {
+    if (!['chrome://newtab/', 'chrome://newtab', 'chrome://new-tab-page/'].includes(page.url())) return;
+    await page.goto(cockpitUrl).catch(() => {});
+  };
+  if (typeof context.on === 'function') context.on('page', page => { void routeCockpit(page); });
+  // The initial target may be emitted before the extension worker is ready.
+  // Await the redirect so callers never receive Chromium's native new-tab
+  // document while the Open Browser cockpit is still attaching.
+  if (typeof context.pages === 'function') await Promise.all(context.pages().map(routeCockpit));
   let stopped = false;
   let lastState;
   const effects = pageActivity();
@@ -81,9 +91,7 @@ export async function chromiumHost(context) {
     throw extensionError('invalid_input_guard_mode', t("OPEN_BROWSER_INPUT_GUARD must be off, fallback or native."));
   const guarded = guardMode !== 'off';
   const setInputGuard = guarded ? managedInput(context, tab => {
-    void worker().then(host => globalThis.openBrowserInputHint
-      ? evaluateWorker(host, pageId => globalThis.openBrowserInputHint(pageId), tab.id)
-      : undefined).catch(() => {});
+    void worker().then(host => evaluateWorker(host, pageId => globalThis.openBrowserInputHint?.(pageId), tab.id)).catch(() => {});
   }, { allowFallback: guardMode === 'fallback', forceFallback: guardMode === 'fallback' }) : undefined;
   let revision = 0, wakeSync;
   function changed() { revision++; wakeSync?.(); }

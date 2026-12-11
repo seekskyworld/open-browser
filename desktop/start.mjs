@@ -32,5 +32,7 @@ if (process.platform === 'darwin' && !(isDevelopmentBuild && process.env.OPEN_BR
   execFileSync('open', [...language, bundle], { stdio: 'inherit' });
 } else {
   const service = fileURLToPath(new URL('../service.mjs', import.meta.url));
+  process.env.OPEN_BROWSER_NATIVE_CDP ??= '1';
+  process.env.OPEN_BROWSER_NATIVE_LIFECYCLE ??= '1';
   execFileSync(process.execPath, [service, '--chromium'], { stdio: 'inherit' });
 }

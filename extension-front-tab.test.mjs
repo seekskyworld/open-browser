@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { chromiumHost } from './chromium-host.mjs';
 import { launchChromiumShell } from './chromium-shell.mjs';
 
 test('the focused native tab must have its own host registration', async t => {
@@ -39,8 +42,29 @@ test('the focused native tab must have its own host registration', async t => {
 
   await worker.evaluate(() => globalThis.openBrowserInputHint('different-page'));
   assert.equal((await front()).inputBlocked, undefined);
-  await worker.evaluate(id => globalThis.openBrowserInputHint(id), record.pageId);
-  assert.equal((await front()).inputBlocked, true);
+  // The native CDP notification arrives in the host process. The hint belongs
+  // to the extension worker, which must resolve the managed page independently.
+  const native = Object.assign(new EventEmitter(), {send:async () => {}, detach:async () => {}});
+  const previousGuard = process.env.OPEN_BROWSER_INPUT_GUARD;
+  let host;
+  try {
+    process.env.OPEN_BROWSER_INPUT_GUARD = 'native';
+    host = await chromiumHost({serviceWorkers:() => [worker], newCDPSession:async () => native});
+  } finally {
+    if (previousGuard === undefined) delete process.env.OPEN_BROWSER_INPUT_GUARD;
+    else process.env.OPEN_BROWSER_INPUT_GUARD = previousGuard;
+  }
+  const tab = {id:record.pageId, page:managed};
+  await host.setInputGuard(tab, true);
+  try {
+    native.emit('Input.openBrowserInputBlocked');
+    const deadline = Date.now() + 2000;
+    while (!(await front()).inputBlocked && Date.now() < deadline) await delay(10);
+    assert.equal((await front()).inputBlocked, true);
+  } finally {
+    await host.setInputGuard(tab, false);
+    host.stop();
+  }
   assert.equal((await front()).mode, 'agent', 'a blocked click only hints at the takeover button');
   await ordinary.bringToFront();
   await worker.evaluate(async groupId => {

@@ -58,20 +58,21 @@ def create_snapshot():
     print(f'{snapshot.name}  {checksum}  ({len(files)} source files)')
 
 
-def packaged_paths(source, mac):
+def packaged_paths(source, mac_app):
     common = {name: 'app/' + name for name in source if
               (('/' not in name and name.endswith('.mjs')) or name.startswith(('browser-extension/', 'studio/', 'skills/')))
               and not name.endswith('.test.mjs')}
     for name in ('package.json', 'package-lock.json'):
         common[name] = 'app/' + name
     common['Docs/THIRD-PARTY-NOTICES.md'] = 'app/THIRD-PARTY-NOTICES.md'
-    if mac:
-        common = {name: 'open-browser.app/Contents/Resources/' + location for name, location in common.items()}
-        common['desktop/icons/open-browser.icns'] = 'open-browser.app/Contents/Resources/open-browser.icns'
-        common['desktop/Info.plist'] = 'open-browser.app/Contents/Info.plist'
+    if mac_app:
+        contents = mac_app + '/Contents/'
+        common = {name: contents + 'Resources/' + location for name, location in common.items()}
+        common['desktop/icons/open-browser.icns'] = contents + 'Resources/open-browser.icns'
+        common['desktop/Info.plist'] = contents + 'Info.plist'
         for lang in ('en', 'zh-Hans'):
             resource = lang + '.lproj/Localizable.strings'
-            common['desktop/' + resource] = 'open-browser.app/Contents/Resources/' + resource
+            common['desktop/' + resource] = contents + 'Resources/' + resource
     else:
         common['Docs/desktop-packages.md'] = 'README.md'
         common['Docs/跨平台试用与发行.md'] = 'README.zh-CN.md'
@@ -90,16 +91,21 @@ def verify():
             if digest(file) != checksum:
                 raise ValueError('Working tree differs from snapshot: ' + name)
     sums = {}
-    for name in (snapshot.name, 'open-browser-macos-arm64.zip', 'open-browser-win32-x64.zip', 'open-browser-linux-x64.tar.gz'):
+    names = [snapshot.name, 'open-browser-macos-arm64.zip', 'open-browser-win32-x64.zip', 'open-browser-linux-x64.tar.gz']
+    for extra in ('open-browser-macos-x64.zip', 'open-browser-macos-arm64.dmg', 'open-browser-macos-x64.dmg'):
+        if (dist / extra).exists() or (dist / (extra + '.sha256')).exists():
+            names.append(extra)
+    for name in names:
         artifact = dist / name
         with artifact.open('rb') as file:
             sums[name] = digest(file)
         if Path(str(artifact) + '.sha256').read_text().split()[0] != sums[name]:
             raise ValueError('Archive checksum mismatch: ' + name)
-        if artifact == snapshot:
+        if artifact == snapshot or artifact.suffix == '.dmg':
             continue
         mac = name.startswith('open-browser-macos-')
-        paths = packaged_paths(source, mac)
+        mac_app = 'open-browser-x64.app' if name == 'open-browser-macos-x64.zip' else 'open-browser.app'
+        paths = packaged_paths(source, mac_app if mac else None)
         if 'win32' in name:
             paths.update({'desktop/icons/open-browser.ico': 'open-browser.ico',
                           'desktop/create-shortcut.ps1': 'create-shortcut.ps1'})

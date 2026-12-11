@@ -1,10 +1,10 @@
 import { t } from '../i18n.mjs';
 import { execFileSync } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { chmod, copyFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { copyApplication, root } from './package-assets.mjs';
+import { copyApplication, fileSha256, root } from './package-assets.mjs';
+import { chromiumVersion, chromiumRevision } from '../chromium-metadata.mjs';
 
 const platforms = {
   'linux-x64': { chrome: 'linux64', executable: 'chrome', node: 'linux-x64.tar.xz',
@@ -17,11 +17,7 @@ const platforms = {
 const platform = process.argv[2] || process.platform + '-' + process.arch;
 const spec = platforms[platform];
 if (!spec) throw new Error(t('Use node desktop/build-portable.mjs linux-x64 or win32-x64'));
-const chromeVersion = '159.0.8154.6';
 const nodeVersion = '22.23.5';
-const info = JSON.parse(await readFile(path.join(root, 'node_modules/playwright-core/browsers.json'), 'utf8')).browsers.find(b => b.name === 'chromium');
-if (info.browserVersion !== chromeVersion) throw new Error(t('Refresh the pinned Chrome archive version and SHA-256.'));
-const playwright = JSON.parse(await readFile(path.join(root, 'node_modules/playwright-core/package.json'), 'utf8'));
 const cache = path.join(root, '.open-browser', 'build-cache', 'portable');
 const output = path.join(root, 'dist');
 await mkdir(cache, { recursive: true });
@@ -29,26 +25,21 @@ await mkdir(output, { recursive: true });
 const python = process.platform === 'win32' ? 'python' : 'python3';
 const pythonArchive = (...args) => execFileSync(python, [path.join(root, 'desktop/portable-archive.py'), ...args], { stdio: 'inherit' });
 
-async function digest(file) {
-  const hash = createHash('sha256');
-  for await (const chunk of createReadStream(file)) hash.update(chunk);
-  return hash.digest('hex');
-}
 async function cached(name, url, sum) {
   const file = path.join(cache, name);
-  if (await digest(file).catch(() => '') === sum) return file;
+  if (await fileSha256(file).catch(() => '') === sum) return file;
   const tmp = file + '.' + randomUUID();
   try {
     execFileSync(process.platform === 'win32' ? 'curl.exe' : 'curl', ['--fail', '--location', '--retry', '2', '--output', tmp, url], { stdio: 'inherit' });
-    if (await digest(tmp) !== sum) throw new Error('SHA-256 mismatch: ' + name);
+    if (await fileSha256(tmp) !== sum) throw new Error('SHA-256 mismatch: ' + name);
     await rename(tmp, file);
     return file;
   } finally { await rm(tmp, { force: true }); }
 }
 const nodeName = 'node-v' + nodeVersion + '-' + spec.node;
 const nodeArchive = await cached(nodeName, 'https://nodejs.org/dist/v' + nodeVersion + '/' + nodeName, spec.nodeHash);
-const chromeArchive = await cached('chrome-' + spec.chrome + '-' + chromeVersion + '.zip',
-  'https://cdn.playwright.dev/builds/cft/' + chromeVersion + '/' + spec.chrome + '/chrome-' + spec.chrome + '.zip', spec.chromeHash);
+const chromeArchive = await cached('chrome-' + spec.chrome + '-' + chromiumVersion + '.zip',
+  'https://storage.googleapis.com/chrome-for-testing-public/' + chromiumVersion + '/' + spec.chrome + '/chrome-' + spec.chrome + '.zip', spec.chromeHash);
 const staging = await mkdtemp(path.join(output, '.open-browser-portable-'));
 const folder = 'open-browser-' + platform;
 const bundle = path.join(staging, folder), app = path.join(bundle, 'app'), node = path.join(bundle, 'node');
@@ -65,23 +56,23 @@ try {
     execFileSync('tar', ['-xf', nodeArchive, '-C', node, '--strip-components', '1', prefix + '/bin/node', prefix + '/LICENSE']);
   }
   const engine = path.join(app, '.open-browser', 'engine');
-  const build = 'chromium-' + info.revision;
+  const build = 'chromium-' + chromiumRevision;
   await mkdir(path.join(engine, build), { recursive: true });
   pythonArchive('extract', chromeArchive, path.join(engine, build));
   const executable = [build, 'chrome-' + spec.chrome, spec.executable].join('/');
-  await writeFile(path.join(engine, 'engine-' + playwright.version + '-' + platform + '.json'), JSON.stringify({ executable }) + '\n');
+  await writeFile(path.join(engine, 'engine-' + chromiumVersion + '-' + platform + '.json'), JSON.stringify({ executable, profileVersion: 2 }) + '\n');
   if (windows) {
     const { brandWindowsIcons } = await import('./brand-windows-icons.mjs');
     await brandWindowsIcons(path.dirname(path.join(engine, executable)));
     await copyFile(path.join(root, 'desktop/icons/open-browser.ico'), path.join(bundle, 'open-browser.ico'));
     await copyFile(path.join(root, 'desktop/create-shortcut.ps1'), path.join(bundle, 'create-shortcut.ps1'));
-    await writeFile(path.join(bundle, 'open-browser.cmd'), '@echo off\r\n"%~dp0node\\node.exe" "%~dp0app\\service.mjs" --chromium %*\r\n');
+    await writeFile(path.join(bundle, 'open-browser.cmd'), '@echo off\r\nset "OPEN_BROWSER_NATIVE_CDP=1"\r\nset "OPEN_BROWSER_NATIVE_LIFECYCLE=1"\r\n"%~dp0node\\node.exe" "%~dp0app\\service.mjs" --chromium %*\r\n');
   } else {
     await copyFile(path.join(root, 'desktop/install-menu-entry.mjs'), path.join(bundle, 'install-menu-entry.mjs'));
     await copyFile(path.join(app, 'browser-extension/icons/open-browser-48.png'),
       path.join(engine, build, 'chrome-' + spec.chrome, 'product_logo_48.png'));
     const launcher = path.join(bundle, 'open-browser');
-    await writeFile(launcher, '#!/bin/sh\nset -eu\nbase=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\nexec "$base/node/bin/node" "$base/app/service.mjs" --chromium "$@"\n');
+    await writeFile(launcher, '#!/bin/sh\nset -eu\nbase=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\n: "${OPEN_BROWSER_NATIVE_CDP:=1}"\n: "${OPEN_BROWSER_NATIVE_LIFECYCLE:=1}"\nexport OPEN_BROWSER_NATIVE_CDP OPEN_BROWSER_NATIVE_LIFECYCLE\nexec "$base/node/bin/node" "$base/app/service.mjs" --chromium "$@"\n');
     await chmod(launcher, 0o755);
   }
   await copyFile(path.join(root, 'Docs/desktop-packages.md'), path.join(bundle, 'README.md'));
@@ -90,7 +81,7 @@ try {
   const name = folder + (windows ? '.zip' : '.tar.gz'), archive = path.join(staging, name);
   if (windows) pythonArchive('pack', bundle, archive);
   else execFileSync('tar', ['--no-xattrs', '-czf', archive, '-C', staging, folder], { env: { ...process.env, COPYFILE_DISABLE: '1' } });
-  const hash = await digest(archive);
+  const hash = await fileSha256(archive);
   await rename(archive, path.join(output, name));
   await writeFile(path.join(output, name + '.sha256'), hash + '  ' + name + '\n');
   console.log(path.join(output, name), hash);

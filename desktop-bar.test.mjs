@@ -12,7 +12,10 @@ import { fileURLToPath } from 'node:url';
 import { OpenBrowserClient } from './sdk.mjs';
 
 async function until(description, get) {
-  const deadline = Date.now() + 12_000;
+  // Desktop-bar startup competes with the other headed fixtures when the
+  // complete unit suite runs. Keep the assertion bounded while allowing the
+  // service and native window registration to finish under that load.
+  const deadline = Date.now() + 30_000;
   do {
     const value = await get();
     if (value) return value;
@@ -108,5 +111,17 @@ test('desktop bar follows the foreground tab and validates clicks against the cu
   from = frames.length;
   click(returned, { action: 'delivery' });
   await waitFrame('hidden bar after returning to the ordinary tab', ordinary, from);
-  await assert.rejects(api.getWorkspace(workspaceId), { code: 'workspace_not_found' });
+  // The native bar is hidden as soon as the kept tab leaves the task group.
+  // Workspace deletion follows after the finish receipt is persisted, so the
+  // visibility event and the service query are intentionally not treated as
+  // one atomic transition.
+  await until('workspace closure', async () => {
+    try {
+      await api.getWorkspace(workspaceId);
+      return false;
+    } catch (error) {
+      if (error.code === 'workspace_not_found') return true;
+      throw error;
+    }
+  });
 });

@@ -177,6 +177,7 @@ globalThis.openBrowserChinese = Object.freeze({
   "Tabs": "标签页",
   "Allow file uploads": "授权上传文件",
   "Task downloads": "任务下载",
+  "Read bounded, redacted browser console entries for a managed page. Entries include type, text, source location and document identity. Use after with the returned nextCursor to poll.": "读取受管页面中有界且已脱敏的浏览器控制台记录。记录包含类型、文本、来源位置和文档身份。使用返回的 nextCursor 和 after 继续轮询。",
   "Export error log": "导出错误日志",
   "Export redacted failures for this task to help diagnose problems.": "导出当前任务的脱敏失败记录，便于排查问题。",
   "Finish task": "结束任务",
