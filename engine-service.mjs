@@ -820,7 +820,7 @@ export class BrowserService {
       ws.credentialRequests.delete(tab.id);
       this.notify(ws);
     };
-    const downloaded = artifact => this.recordDownload(ws,tab,ws.downloads.receive(tab.id,artifact));
+    const downloaded = artifact => this.recordDownload(ws,tab,ws.downloads.receive(tab.id,artifact),this.downloadOperation(ws,tab));
     if (!page.nativePage) page.on('download', downloaded);
     page.on('framenavigated', navigated);
     page.on('framedetached', navigated);
@@ -1242,17 +1242,22 @@ export class BrowserService {
     const downloadDir = ws.browserContextId
       ? path.join(stateDir, 'open-browser-downloads', ws.id)
       : path.join(stateDir, 'open-browser-downloads', 'shared');
-    tab.nativeDownloadTracker = await this.nativeAdapter.createDownloadTracker(tab, {
-      downloadDir,
-      ...(ws.browserContextId ? { browserContextId: ws.browserContextId } : {}),
-    });
-    tab.nativeDownloadTracker.on('begin', item => {
+    // Snapshot the operation at downloadWillBegin. A metadata lookup may
+    // finish during another operation, including when none was active here.
+    const captureDownload = () => {
       const initial=tab.initialPopup;
       const owner=initial && tab.page.url()===initial.marker && pageControl(ws,tab).mode==='agent' &&
         ws.pages.get(initial.opener.id)===initial.opener ? initial.opener : tab;
+      return {owner,op:this.downloadOperation(ws,owner)};
+    };
+    tab.nativeDownloadTracker = await this.nativeAdapter.createDownloadTracker(tab, {
+      downloadDir, captureDownload,
+      ...(ws.browserContextId ? { browserContextId: ws.browserContextId } : {}),
+    });
+    tab.nativeDownloadTracker.on('begin', (item, {owner,op} = captureDownload()) => {
       const resourceId = ws.downloads.receiveNative(owner.id, item);
       if (!resourceId) return;
-      this.recordDownload(ws,owner,resourceId);
+      this.recordDownload(ws,owner,resourceId,op);
       const readCurrent = () => {
         const tracker = tab.nativeDownloadTracker;
         if (!tracker || tracker.closed) return { state: 'canceled' };
@@ -1340,11 +1345,14 @@ export class BrowserService {
     return {...view,screenshot:frame};
   }
 
-  recordDownload(ws,tab,resourceId) {
-    if (!resourceId) return;
+  downloadOperation(ws,tab) {
     // Waiting for a delayed download outlives the input dispatch flag.
-    const op=[...ws.jobs].find(job=>job.pageId===tab.id &&
+    return [...ws.jobs].find(job=>job.pageId===tab.id &&
       (job.dispatched || (job.pendingDownloads && job.receipt.state==='running' && job.receipt.completedSteps>0)));
+  }
+
+  recordDownload(ws,tab,resourceId,op) {
+    if (!resourceId) return;
     op?.pendingDownloads?.add(resourceId);
     this.store.event(ws.owner,ws.id,'download','receiving',op?.receipt.operationId,null,{pageId:tab.id,resourceId});
   }

@@ -230,3 +230,29 @@ test('download progress before attribution is delivered once and cannot outlive 
     await tracker.close();
   }
 });
+
+test('a delayed redirect lookup cannot satisfy a later operation on the same page', async () => {
+  const {BrowserService} = await import('./engine-service.mjs');
+  const service = Object.create(BrowserService.prototype);
+  const bus = new Bus(), gate = Promise.withResolvers(), operations = [];
+  service.nativeAdapter = {createDownloadTracker: async (_,options) =>
+    new NativeDownloadTracker(bus,{...options,matchFrame:()=>gate.promise})};
+  service.store = {event:(_owner,_workspace,_kind,_state,id)=>operations.push(id)};
+  const job = id => ({pageId:'page',dispatched:true,receipt:{operationId:id},pendingDownloads:new Set()});
+  const first = job('first'), next = job('next');
+  const tab = {id:'page',nativePage:{},page:new EventEmitter()};
+  const ws = {id:'ws',jobs:new Set([first]),downloads:{receiveNative:(_,item)=>item.id}};
+  await service.installNativeDownloadTracker(ws,tab);
+  const tracker = tab.nativeDownloadTracker;
+  const begin = guid => tracker.onEvent('begin',{frameId:'popup',guid,url:'https://cdn.example/report'});
+  const started = begin('before');
+  ws.jobs.clear();
+  const idle = begin('idle');
+  ws.jobs.add(next);
+  gate.resolve(true);
+  await Promise.all([started,idle]);
+  assert.deepEqual(operations,['first',undefined]);
+  assert.deepEqual([...first.pendingDownloads],['before']);
+  assert.equal(next.pendingDownloads.size,0);
+  await tracker.close();
+});

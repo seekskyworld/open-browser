@@ -195,7 +195,7 @@ export function popupDownloads(bus, session, opener, now = () => performance.now
 
 /** Track native browser downloads and expose a bounded, deterministic record. */
 export class NativeDownloadTracker extends EventEmitter {
-  constructor(connection, { downloadDir, maxDownloads = 128, frameId, browserContextId, matchFrame, onClose } = {}) {
+  constructor(connection, { downloadDir, maxDownloads = 128, frameId, browserContextId, matchFrame, captureDownload, onClose } = {}) {
     super();
     if (!connection || typeof connection.send !== 'function' || typeof connection.on !== 'function')
       throw new TypeError('A CDP connection with send() and on() is required');
@@ -205,6 +205,7 @@ export class NativeDownloadTracker extends EventEmitter {
     this.maxDownloads = maxDownloads;
     this.frameId = frameId;
     this.browserContextId = browserContextId;
+    this.captureDownload = captureDownload;
     this.matchFrame = typeof matchFrame === 'function' ? matchFrame : null;
     this.onClose = typeof onClose === 'function' ? onClose : null;
     this.entries = new Map();
@@ -241,11 +242,11 @@ export class NativeDownloadTracker extends EventEmitter {
         if (typeof match.then === 'function') {
           // Small attachments often finish while Chromium metadata is pending.
           // Progress events are cumulative, so only the latest one is needed.
-          const pending = {};
+          const pending = {context:this.captureDownload?.()};
           this.checking.set(id,pending);
           return match.then(accepted=>{
             if (!this.checking.delete(id) || !accepted) return;
-            this.#begin(id,params);
+            this.#begin(id,params,pending.context);
             if (pending.progress) this.onEvent('progress',pending.progress);
           },()=>this.checking.delete(id));
         }
@@ -272,7 +273,7 @@ export class NativeDownloadTracker extends EventEmitter {
     this.emit('progress', { ...entry });
   }
 
-  #begin(id,params) {
+  #begin(id,params,context) {
     const entry = {
       id,
       guid: id,
@@ -288,7 +289,7 @@ export class NativeDownloadTracker extends EventEmitter {
     };
     Object.defineProperty(entry, 'cancel', {value: () => this.cancel(id), enumerable: false});
     this.entries.set(id, entry);
-    this.emit('begin', entry);
+    this.emit('begin', entry, context);
   }
 
   get(id) {
