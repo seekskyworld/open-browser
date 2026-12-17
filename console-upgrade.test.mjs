@@ -29,17 +29,24 @@ test('Console keeps the same new-tab provider across a main extension upgrade',{
         await delay(1000);
         const worker=context.serviceWorkers().find(w=>w.url()===workerUrl);
         assert.equal(await worker.evaluate(()=>chrome.runtime.getManifest().version),manifest.version);
+        if (manifest.permissions.includes('downloads'))
+          assert.equal(await worker.evaluate(()=>typeof chrome.downloads?.search),'function');
         assert.equal(await page.evaluate(()=>location.href),'chrome-extension://'+id+'/index.html');
       } finally { await context.close(); }
     } finally { await host.close(); }
     return JSON.parse(await readFile(file));
   };
+  const {permissions,version}=manifest;
+  const parts=version.split('.').map(Number);
+  parts[parts.length-1]=Math.max(0,parts.at(-1)-1);
+  manifest.version=parts.join('.');
+  manifest.permissions=permissions.filter(name=>name!=='downloads');
+  await writeFile(manifestPath,JSON.stringify(manifest));
   const prefs=await launch();
   const before=prefs.extensions.settings[id];
   assert.ok(before);
-  const parts=manifest.version.split('.').map(Number);
-  parts[parts.length-1]++;
-  manifest.version=parts.join('.');
+  manifest.version=version;
+  manifest.permissions=permissions;
   await writeFile(manifestPath,JSON.stringify(manifest));
   const after=(await launch()).extensions.settings[id];
   assert.equal(after.path,before.path);

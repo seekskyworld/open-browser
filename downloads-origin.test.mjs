@@ -23,6 +23,7 @@ test('browser-mode unauthorized attachment download is cancelled and surfaced as
   await once(other, 'listening');
   const otherOrigin = 'http://127.0.0.1:' + other.address().port;
   const site = createServer((_req, res) => {
+    if (_req.url==='/redirect') return res.writeHead(302,{location:otherOrigin+'/secret.txt?token=SECRET_TOK'}).end();
     res.writeHead(200, {'Content-Type': 'text/html; charset=utf-8'})
       .end('<a href="' + otherOrigin + '/secret.txt?q-sign-algorithm=sha1&q-signature=TOPSECRET_COS_SIG&token=SECRET_TOK">External attachment</a>');
   });
@@ -119,6 +120,30 @@ test('browser-mode unauthorized attachment download is cancelled and surfaced as
   const stagedAfterAdopted = await readdir(path.join(state, 'open-browser-downloads', 'shared')).catch(() => []);
   assert.deepEqual(stagedAfterAdopted, []);
   await sdk.workspace({method:'closeWorkspace', params:{workspaceId:adoptedWs.workspaceId}});
+  // A detached popup with a verified redirect still needs permission
+  // for its final origin. Do not expose a signed URL or the denied bytes.
+  const current = app.sharedContext.pages().find(tab=>tab.url()===origin+'/');
+  await current.evaluate(()=>{
+    const button=document.createElement('button');
+    button.textContent='Redirect export';
+    button.onclick=()=>setTimeout(()=>{
+      const link=document.createElement('a');
+      link.href='/redirect';
+      link.target='_blank';
+      link.rel='opener';
+      link.click();
+    },50);
+    document.body.append(button);
+  });
+  const redirectView=await sdk.observe(page);
+  const before=await sdk.activity({method:'listEvents',params:{cursorOnly:true,workspaceId:page.workspaceId}});
+  await sdk.act({...page,documentId:redirectView.documentId,controlGeneration:redirectView.controlGeneration,
+    operationId:'redirect-denied',actions:[{kind:'click',ref:redirectView.elements.find(el=>el.name==='Redirect export').ref}]});
+  const denied=await sdk.activity({method:'waitForEvent',params:{after:before.nextCursor,kind:'download',timeoutMs:5000,...page}});
+  assert.equal(denied.event?.state,'origin_denied');
+  assert.equal(otherRequests,3);
+  assert.deepEqual(await sdk.files({method:'listDownloads',params:{workspaceId:page.workspaceId}}),[]);
+  assert.doesNotMatch(JSON.stringify(denied),/SECRET_TOK|secret\.txt/);
   // A CDN attachment needs no document or script privileges.
   const block = workspace.blockedOrigins.find(item => item.resourceType === 'download' && item.origin === otherOrigin);
   assert.equal(block.scope, 'download');

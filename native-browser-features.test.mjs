@@ -169,3 +169,64 @@ test('interleaved exports remain isolated across documents, workspaces and ident
   a.close(); b.close();
   assert.equal(bus.listenerCount('Target.targetCreated'),0);
 });
+
+test('redirects require the exact original and final addresses from one active target',async()=>{
+  const {createHash}=await import('node:crypto');
+  const hash=url=>createHash('sha256').update(url).digest('hex');
+  const start='https://app.example/export?job=1', final='https://cdn.example/file.zip';
+  const record={initial:hash(start),final:hash(final)};
+  const bus=new Bus();
+  let clock=0;
+  const pop=popupDownloads(bus,'session','parent',()=>clock);
+  const open=()=>{
+    bus.emitCdp('Page.windowOpen',{url:start+'#ignored'},'session');
+    bus.emitCdp('Target.targetCreated',{targetInfo:{type:'page',targetId:'popup',openerId:'parent',url:''}});
+  };
+  for (const invalid of [null,{}, {...record,initial:hash(start+'1')},{...record,final:hash(final+'2')}]) {
+    open();
+    assert.equal(await pop.take('popup',final,async()=>invalid),false);
+  }
+  open();
+  assert.equal(await pop.take('popup',final,async()=>{throw Error('worker offline');}),false);
+  for (const invalidate of [
+    ()=>bus.emitCdp('Page.frameNavigated',{frame:{}},'session'),
+    ()=>bus.emitCdp('Target.targetInfoChanged',{targetInfo:{targetId:'popup',url:start}}),
+    ()=>{clock+=16000;},
+  ]) {
+    open();
+    const pending=pop.take('popup',final,async()=>record);
+    invalidate();
+    assert.equal(await pending,false);
+  }
+  open();
+  let calls=0;
+  const lookup=async()=>{calls++;return record;};
+  assert.equal(pop.take('foreign',final,lookup),false);
+  assert.equal(await pop.take('popup',final,lookup),true);
+  assert.equal(pop.take('popup',final,lookup),false);
+  open();
+  assert.equal(pop.take('popup',start,lookup),true);
+  assert.equal(calls,1);
+  pop.close();
+});
+
+test('download progress before attribution is delivered once and cannot outlive its tracker',async()=>{
+  for(const outcome of ['accepted','rejected','closed']) {
+    const bus=new Bus(), gate=Promise.withResolvers(), events=[];
+    const tracker=new NativeDownloadTracker(bus,{downloadDir:tmpdir(),matchFrame:()=>gate.promise});
+    tracker.on('begin',item=>events.push(item.state));
+    tracker.on('complete',item=>events.push(item.state));
+    const start={frameId:'popup',guid:'g1',url:'https://cdn.example/a'};
+    const result=tracker.onEvent('begin',start);
+    bus.emitCdp('Browser.downloadWillBegin',start);
+    bus.emitCdp('Browser.downloadProgress',{guid:'g1',state:'inProgress',receivedBytes:1});
+    bus.emitCdp('Browser.downloadProgress',{guid:'g1',state:'completed',receivedBytes:42});
+    assert.deepEqual(tracker.list(),[]);
+    if(outcome==='closed') await tracker.close();
+    gate.resolve(outcome!=='rejected');
+    await result;
+    assert.deepEqual(events,outcome==='accepted'?['receiving','completed']:[]);
+    if(outcome==='accepted') assert.equal(tracker.get('g1').receivedBytes,42);
+    await tracker.close();
+  }
+});

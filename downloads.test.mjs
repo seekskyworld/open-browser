@@ -26,11 +26,13 @@ test('two Chromium workspaces download distinct PDFs with the same filename, aut
   const site = createServer(async (req,res)=>{
     const url = new URL(req.url,'http://localhost'), key = url.searchParams.get('key');
     if (url.pathname === '/late') { lateResponse = res; return; }
+    if (url.pathname === '/redirect') return res.writeHead(302,{location:'/file?key='+key}).end();
+    if (url.pathname === '/double') return res.writeHead(307,{location:'/redirect?key='+key}).end();
     if (url.pathname === '/file') {
       downloads.set(key, (downloads.get(key)||0) + 1);
       const report = await app.sharedContext.newPage();
       try {
-        await report.setContent('<h1>Workspace report</h1><p>Account ' + (key === 'alpha' ? 'alpha' : 'beta') + '</p>');
+        await report.setContent('<h1>Workspace report</h1><p>Account ' + (key.startsWith('alpha') ? 'alpha' : 'beta') + '</p>');
         const bytes = await report.pdf();
         reports.set(key,bytes);
         res.writeHead(200,{'Content-Type':'application/pdf','Content-Disposition':'attachment; filename="report.pdf"'}).end(bytes);
@@ -169,31 +171,35 @@ test('two Chromium workspaces download distinct PDFs with the same filename, aut
 
   // An async export creates a native temporary target outside the original
   // trusted click. Its attachment must be readable only in the opener's task.
-  const exportPage = await sdk.open({name:'Async export',url:origin+'/?key=async'});
-  const exportTask = {workspaceId:exportPage.workspaceId,page:exportPage,
-    tab:app.sharedContext.pages().find(p=>p.url()===origin+'/?key=async')};
-  await exportTask.tab.evaluate(()=>{
-    const button = document.createElement('button');
-    button.textContent = 'Generate file';
-    button.onclick = () => setTimeout(()=>{
-      const link = document.createElement('a');
-      link.href = '/file?key=async';
-      link.target = '_blank';
-      link.rel = 'opener';
-      link.click();
-    },50);
-    document.body.append(button);
-  });
-  await click(exportTask,'Generate file');
-  const result = await ready(exportTask);
-  assert.equal(result.pageId,exportTask.page.pageId);
-  const content = await sdk.files({method:'readOutput',params:{
-    workspaceId:exportTask.workspaceId,outputId:result.outputId,limit:64*1024,
-  }});
-  assert.deepEqual(Buffer.from(content.data,'base64'),reports.get('async'));
-  assert.equal(downloads.get('async'),1);
-  assert.equal((await get(exportTask)).length,1);
-  await sdk.workspace({method:'closeWorkspace',params:{workspaceId:exportTask.workspaceId}});
+  async function checkExport(key,route) {
+    const url = origin+'/?key='+key;
+    const page = await sdk.open({name:key,url});
+    const task = {workspaceId:page.workspaceId,page,tab:app.sharedContext.pages().find(p=>p.url()===url)};
+    await task.tab.evaluate(href=>{
+      const button = document.createElement('button');
+      button.textContent = 'Generate file';
+      button.onclick = () => setTimeout(()=>{
+        const link = document.createElement('a');
+        link.href = href;
+        link.target = '_blank';
+        link.rel = 'opener';
+        link.click();
+      },50);
+      document.body.append(button);
+    },'/'+route+'?key='+key);
+    await click(task,'Generate file');
+    const result = await ready(task);
+    assert.equal(result.pageId,task.page.pageId);
+    const content = await sdk.files({method:'readOutput',params:{
+      workspaceId:task.workspaceId,outputId:result.outputId,limit:64*1024,
+    }});
+    assert.deepEqual(Buffer.from(content.data,'base64'),reports.get(key));
+    assert.equal(downloads.get(key),1);
+    assert.equal((await get(task)).length,1);
+    await sdk.workspace({method:'closeWorkspace',params:{workspaceId:task.workspaceId}});
+  }
+  await checkExport('async','file');
+  await Promise.all([checkExport('alpha-redirect','redirect'),checkExport('beta-redirect','double')]);
 
   // A same-origin in-memory export exercises the real Chromium download
   // manager while bytes are still being copied to its temporary artifact.

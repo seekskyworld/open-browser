@@ -207,6 +207,28 @@ export async function chromiumHost(context) {
           !['queued','running','completed'].includes(activity.phase)) changed();
       else activityTimer ??= setTimeout(changed, 32);
     },
+    async downloadSource(filename) {
+      // allowAndName uses the CDP GUID as the full staging basename. Never
+      // enumerate history or return signed URLs across the worker boundary.
+      return evaluateWorker(await worker(), async filename => {
+        for (const wait of [0,25,75,200,500]) {
+          if (wait) await new Promise(resolve=>setTimeout(resolve,wait));
+          const items = await chrome.downloads.search({filename,limit:2});
+          if (!items.length) continue;
+          const [item] = items;
+          if (items.length !== 1 || item.filename !== filename || item.incognito) return null;
+          const digest = async raw => {
+            const url = URL.parse(raw);
+            if (!url || !['http:','https:'].includes(url.protocol)) return null;
+            url.hash = '';
+            const hash = await crypto.subtle.digest('SHA-256',new TextEncoder().encode(url.href));
+            return Array.from(new Uint8Array(hash),b=>b.toString(16).padStart(2,'0')).join('');
+          };
+          return {initial:await digest(item.url), final:await digest(item.finalUrl)};
+        }
+        return null;
+      },filename);
+    },
     async humanGroupTargets(tasks) {
       return evaluateWorker(await worker(), async tasks => {
         const groups = await chrome.tabGroups.query({color:'green'});

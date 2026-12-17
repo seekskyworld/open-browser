@@ -134,7 +134,7 @@ export function popupDownloads(bus, session, opener, now = () => performance.now
   const transferWindow = 15000;
   const prune = time => {
     while (requests.length && time - requests[0].time > transferWindow) requests.shift();
-    for (const [id,created] of pending) if (time-created > transferWindow) pending.delete(id);
+    for (const [id,{created}] of pending) if (time-created > transferWindow) pending.delete(id);
   };
   const reset = () => { requests.length = 0; pending.clear(); };
   const listeners = {
@@ -153,7 +153,7 @@ export function popupDownloads(bus, session, opener, now = () => performance.now
       const time = now();
       prune(time);
       if (pending.size >= limit) pending.delete(pending.keys().next().value);
-      pending.set(t.targetId,time);
+      pending.set(t.targetId,{created:time});
     },
     'Target.targetInfoChanged': ({targetInfo:t}) => {
       if (t.url && t.url !== 'about:blank') pending.delete(t.targetId);
@@ -164,16 +164,27 @@ export function popupDownloads(bus, session, opener, now = () => performance.now
   };
   for (const [name,fn] of Object.entries(listeners)) bus.on(name,fn);
   return {
-    take(id,url) {
+    take(id,url,lookup) {
       prune(now());
-      const created = pending.get(id);
-      if (created === undefined) return false;
-      pending.delete(id);
+      const target = pending.get(id);
+      if (!target || target.checking) return false;
       const hash = digest(url);
-      const index = requests.findIndex(r => r.hash === hash && Math.abs(r.time-created) <= pairWindow);
-      if (index < 0) return false;
-      requests.splice(index,1);
-      return true;
+      const candidates = requests.filter(r=>Math.abs(r.time-target.created)<=pairWindow);
+      const consume = initial => {
+        prune(now());
+        if (pending.get(id)!==target) return false;
+        pending.delete(id);
+        const index = requests.findIndex(r=>r.hash===initial && candidates.includes(r));
+        if (index < 0) return false;
+        requests.splice(index,1);
+        return true;
+      };
+      if (!lookup || !hash || !candidates.length || candidates.some(r=>r.hash===hash)) return consume(hash);
+      // A redirect can finish before a renderer network listener attaches.
+      // Require both endpoints of the same GUID-bound browser download.
+      target.checking = true;
+      return lookup().then(record=>consume(record?.final===hash ? record.initial : null),
+        ()=>consume(null));
     },
     close() {
       for (const [name,fn] of Object.entries(listeners)) bus.off(name,fn);
@@ -197,6 +208,7 @@ export class NativeDownloadTracker extends EventEmitter {
     this.matchFrame = typeof matchFrame === 'function' ? matchFrame : null;
     this.onClose = typeof onClose === 'function' ? onClose : null;
     this.entries = new Map();
+    this.checking = new Map();
     this.enabled = false;
     this.closed = false;
     this.onEvent = this.onEvent.bind(this);
@@ -217,37 +229,36 @@ export class NativeDownloadTracker extends EventEmitter {
   }
 
   onEvent(kind, params = {}, event = {}) {
+    if (this.closed) return;
     if (kind === 'begin') {
+      const id = String(params.guid || randomUUID());
+      if (this.entries.has(id) || this.checking.has(id) ||
+          this.entries.size + this.checking.size >= this.maxDownloads) return;
       if (this.matchFrame) {
-        if (!params.frameId || !this.matchFrame(params.frameId, params.url)) return;
+        if (!params.frameId) return;
+        const match = this.matchFrame(params.frameId,params.url,params.guid);
+        if (!match) return;
+        if (typeof match.then === 'function') {
+          // Small attachments often finish while Chromium metadata is pending.
+          // Progress events are cumulative, so only the latest one is needed.
+          const pending = {};
+          this.checking.set(id,pending);
+          return match.then(accepted=>{
+            if (!this.checking.delete(id) || !accepted) return;
+            this.#begin(id,params);
+            if (pending.progress) this.onEvent('progress',pending.progress);
+          },()=>this.checking.delete(id));
+        }
       } else if (this.frameId && params.frameId && params.frameId !== this.frameId) {
         return;
       }
-      if (this.entries.size >= this.maxDownloads) return;
-      params = params || {};
-      const id = String(params.guid || randomUUID());
-      if (this.entries.has(id)) return;
-      const entry = {
-        id,
-        guid: id,
-        url: String(params.url || ''),
-        suggestedFilename: String(params.suggestedFilename || 'download'),
-        state: 'receiving',
-        receivedBytes: 0,
-        totalBytes: Number.isFinite(params.totalBytes) ? params.totalBytes : undefined,
-        // `allowAndName` stores the artifact under the download GUID. Chrome
-        // may omit filePath from Browser.downloadProgress, so retain the
-        // deterministic path locally for delivery and cleanup.
-        filePath: path.join(this.downloadDir, id),
-      };
-      Object.defineProperty(entry, 'cancel', {value: () => this.cancel(id), enumerable: false});
-      this.entries.set(id, entry);
-      this.emit('begin', entry);
-      return;
+      return this.#begin(id,params);
     }
     if (kind !== 'progress') return;
     params = params || {};
     const id = String(params.guid || '');
+    const pending = this.checking.get(id);
+    if (pending) { pending.progress = params; return; }
     const entry = this.entries.get(id);
     if (!entry) return;
     entry.receivedBytes = Number(params.receivedBytes) || 0;
@@ -259,6 +270,25 @@ export class NativeDownloadTracker extends EventEmitter {
       this.emit(entry.state === 'completed' ? 'complete' : 'cancel', { ...entry });
     }
     this.emit('progress', { ...entry });
+  }
+
+  #begin(id,params) {
+    const entry = {
+      id,
+      guid: id,
+      url: String(params.url || ''),
+      suggestedFilename: String(params.suggestedFilename || 'download'),
+      state: 'receiving',
+      receivedBytes: 0,
+      totalBytes: Number.isFinite(params.totalBytes) ? params.totalBytes : undefined,
+      // `allowAndName` stores the artifact under the download GUID. Chrome
+      // may omit filePath from Browser.downloadProgress, so retain the
+      // deterministic path locally for delivery and cleanup.
+      filePath: path.join(this.downloadDir, id),
+    };
+    Object.defineProperty(entry, 'cancel', {value: () => this.cancel(id), enumerable: false});
+    this.entries.set(id, entry);
+    this.emit('begin', entry);
   }
 
   get(id) {
@@ -287,6 +317,7 @@ export class NativeDownloadTracker extends EventEmitter {
     this.connection.off('Browser.downloadWillBegin', this.onBegin);
     this.connection.off('Browser.downloadProgress', this.onProgress);
     this.entries.clear();
+    this.checking.clear();
     await this.onClose?.();
   }
 }

@@ -339,7 +339,7 @@ export function installNativeNetworkPolicy(connection, page, options) {
  * still supply a CDP discovery session for embedders, but no automation
  * runtime is imported or required by this adapter.
  */
-export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portFile} = {}) {
+export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portFile, downloadSource} = {}) {
   const resolvedPortFile = portFile || browser?.__openBrowserDevtoolsPortFile || browser?.host?.portFile;
   if (!resolvedPortFile && (!browser || typeof browser.newBrowserCDPSession !== 'function'))
     throw Object.assign(new TypeError('A native browser surface or CDP discovery session is required'), {code: 'native_cdp_unavailable'});
@@ -537,7 +537,9 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
         ...options,
         frameId,
         browserContextId,
-        matchFrame: options.frameId ? undefined : (id,url) => frames.has(id) || popups.take(id,url),
+        matchFrame: options.frameId ? undefined : (id,url,guid) => frames.has(id) ||
+          popups.take(id,url,!browserContextId && downloadSource && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(guid)
+            ? () => downloadSource(path.resolve(options.downloadDir,guid)) : undefined),
         onClose: cleanup,
       });
       downloadTrackers.add(tracker);
