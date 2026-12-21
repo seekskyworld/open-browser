@@ -58,7 +58,7 @@ globalThis.openBrowserChinese = Object.freeze({
   "The original tab was closed or detached.": "原标签页已关闭或解绑",
   "Syncing": "同步中",
   "Retry takeover": "重试人工接管",
-  "Return to agent": "交回 Agent",
+  "Hand back to agent": "交回 Agent",
   "Take over this tab": "接管此页",
   "Ordinary tab": "普通标签页",
   "The task ended or the service restarted.": "原任务已结束或服务已重启",

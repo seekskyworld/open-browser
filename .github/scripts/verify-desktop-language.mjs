@@ -100,7 +100,7 @@ try {
     assert.equal(invalid.error,'invalid_language');
     let generation = first.controlGeneration;
     for (const [language, take, give, refresh] of [
-      ['en','Take over this tab','Return to agent','Refresh'],
+      ['en','Take over this tab','Hand back to agent','Refresh'],
       ['zh-CN','接管此页','交回 Agent','刷新'],
     ]) {
       await select.selectOption(language);

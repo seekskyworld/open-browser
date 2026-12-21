@@ -19,5 +19,7 @@
 "Unverified" = "待核实";
 "Transferring" = "交接中";
 "Human in control" = "人工控制";
-"Return to agent" = "交回 Agent";
+"Hand back to agent" = "交回 Agent";
 "Could not start the manual browser." = "无法启动手动浏览窗口。";
+"Collapse control bar" = "收起控制栏";
+"Expand control bar" = "展开控制栏";

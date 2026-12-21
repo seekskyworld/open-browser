@@ -55,7 +55,7 @@ test('control window runs automatic and missing-credential flows and hands back 
   assert.equal(await window.locator('#credential-view').isVisible(), false);
   await window.getByRole('button', { name: msg("Take over page") }).click();
   await window.locator('#mode').filter({ hasText: msg("User in control") }).waitFor();
-  await window.getByRole('button', { name: msg("Return to agent") }).click();
+  await window.getByRole('button', { name: msg("Hand back to agent") }).click();
   await window.getByRole('button', { name: msg("Read page") }).click();
   await window.locator('#snapshot').filter({ hasText: msg("My account") }).waitFor();
   await window.getByRole('button', { name: msg("New workspace") }).click();

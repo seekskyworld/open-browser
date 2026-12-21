@@ -24,16 +24,14 @@
 }
 @end
 
-// Reserve the button's place in the stack without making the label panel interactive.
-@interface OBButtonSlot : NSView
-@property(weak) NSButton *button;
-@end
-@implementation OBButtonSlot
-- (NSSize)intrinsicContentSize {
-    NSSize size = self.button.intrinsicContentSize;
-    return NSMakeSize(ceil(size.width), ceil(size.height));
+// A borderless child window needs the entire bezel, including the part
+// outside AppKit's alignment rectangle.
+static NSSize ButtonSize(NSButton *button) {
+    NSSize size = button.intrinsicContentSize;
+    NSRect frame = [button frameForAlignmentRect:(NSRect){NSZeroPoint, size}];
+    return NSMakeSize(ceil(MAX(frame.size.width, button.cell.cellSize.width)) + 8,
+                      MAX(24, ceil(frame.size.height)));
 }
-@end
 
 static BOOL IsChildOfService(pid_t pid, pid_t servicePID) {
     for (int i = 0; i < 8 && pid > 1; i++) {
@@ -49,17 +47,24 @@ static BOOL IsChildOfService(pid_t pid, pid_t servicePID) {
 
 // WindowServer and chrome.windows both express these bounds in desktop points,
 // measured from the top left of the primary display.
-static BOOL FrontWindowMatches(pid_t pid, CGRect expected) {
-    NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
-        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+static BOOL WindowListMatches(NSArray *windows, pid_t pid, CGRect expected) {
     for (NSDictionary *info in windows) {
         if ([info[(id)kCGWindowOwnerPID] intValue] != pid || [info[(id)kCGWindowLayer] integerValue] != 0) continue;
         CGRect bounds;
         if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)info[(id)kCGWindowBounds], &bounds)) continue;
+        // Chromium places a short URL preview above the window on link hover.
+        // Skip it, but never search behind another full browser window.
+        if (bounds.size.height < 120) continue;
         return fabs(bounds.origin.x - expected.origin.x) <= 3 && fabs(bounds.origin.y - expected.origin.y) <= 3 &&
                fabs(bounds.size.width - expected.size.width) <= 3 && fabs(bounds.size.height - expected.size.height) <= 3;
     }
     return NO;
+}
+
+static BOOL FrontWindowMatches(pid_t pid, CGRect expected) {
+    NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+    return WindowListMatches(windows, pid, expected);
 }
 
 static NSString *Text(id value) { return [value isKindOfClass:NSString.class] ? value : @""; }
@@ -67,7 +72,8 @@ static NSString *Text(id value) { return [value isKindOfClass:NSString.class] ? 
 @interface OBControlBar ()
 @property(strong) OBPanel *panel;
 @property(strong) NSArray<OBPanel *> *controls;
-@property(strong) NSArray<OBButtonSlot *> *slots;
+@property(strong) OBBarButton *toggle;
+@property(copy) NSString *collapsedPage;
 @property(strong) NSTextField *agent, *status;
 @property(strong) OBBarButton *button, *delivery;
 @property(strong) NSView *dot;
@@ -110,12 +116,11 @@ static NSString *Text(id value) { return [value isKindOfClass:NSString.class] ? 
     _dot = [NSView new];
     _dot.wantsLayer = YES;
     _dot.layer.cornerRadius = 4;
-    [_dot.widthAnchor constraintEqualToConstant:8].active = YES;
-    [_dot.heightAnchor constraintEqualToConstant:8].active = YES;
+
     _agent = [NSTextField labelWithString:@""];
     _agent.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
     _agent.lineBreakMode = NSLineBreakByTruncatingTail;
-    [_agent setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+
     _status = [NSTextField labelWithString:@""];
     _status.font = [NSFont systemFontOfSize:12];
     _status.textColor = NSColor.secondaryLabelColor;
@@ -127,11 +132,13 @@ static NSString *Text(id value) { return [value isKindOfClass:NSString.class] ? 
     _delivery.bezelStyle = NSBezelStyleRounded;
     _delivery.controlSize = NSControlSizeSmall;
     _delivery.toolTip = OBLocalizedString(@"Finish this agent task and keep its open pages");
-    _slots = @[[OBButtonSlot new], [OBButtonSlot new]];
-    _slots[0].button = _button;
-    _slots[1].button = _delivery;
+    _toggle = [OBBarButton buttonWithTitle:@"" target:self action:@selector(toggleBar:)];
+    _toggle.bordered = NO;
+    _toggle.imagePosition = NSImageOnly;
+    _status.lineBreakMode = NSLineBreakByTruncatingTail;
+    for (NSView *view in @[_dot, _agent, _status]) [surface addSubview:view];
     NSMutableArray *controls = [NSMutableArray array];
-    for (OBBarButton *button in @[_button, _delivery]) {
+    for (OBBarButton *button in @[_button, _delivery, _toggle]) {
         OBPanel *control = [[OBPanel alloc] initWithContentRect:NSMakeRect(0, 0, 90, 24)
             styleMask:_panel.styleMask backing:NSBackingStoreBuffered defer:NO];
         control.opaque = NO;
@@ -146,16 +153,6 @@ static NSString *Text(id value) { return [value isKindOfClass:NSString.class] ? 
         [controls addObject:control];
     }
     _controls = [controls copy];
-    NSStackView *row = [NSStackView stackViewWithViews:@[_dot, _agent, _status, _slots[0], _slots[1]]];
-    row.spacing = 8;
-    row.alignment = NSLayoutAttributeCenterY;
-    row.translatesAutoresizingMaskIntoConstraints = NO;
-    [surface addSubview:row];
-    [NSLayoutConstraint activateConstraints:@[
-        [row.leadingAnchor constraintEqualToAnchor:surface.leadingAnchor constant:13],
-        [row.trailingAnchor constraintEqualToAnchor:surface.trailingAnchor constant:-10],
-        [row.centerYAnchor constraintEqualToAnchor:surface.centerYAnchor]
-    ]];
     NSNotificationCenter *events = NSWorkspace.sharedWorkspace.notificationCenter;
     [events addObserver:self selector:@selector(frontChanged:) name:NSWorkspaceDidActivateApplicationNotification object:nil];
     [events addObserver:self selector:@selector(frontChanged:) name:NSWorkspaceActiveSpaceDidChangeNotification object:nil];
@@ -183,19 +180,61 @@ static NSString *Text(id value) { return [value isKindOfClass:NSString.class] ? 
     [self.panel orderOut:nil];
 }
 
-- (void)layoutButtons {
-    [self.panel.contentView layoutSubtreeIfNeeded];
-    for (NSUInteger i = 0; i < self.controls.count; i++) {
-        OBPanel *window = self.controls[i];
-        NSView *slot = self.slots[i];
-        NSRect rect = [slot convertRect:slot.bounds toView:nil];
-        rect = NSIntersectionRect(rect, self.panel.contentView.bounds);
-        if (NSIsEmptyRect(rect)) { [window orderOut:nil]; continue; }
-        NSRect frame = [self.panel convertRectToScreen:rect];
-        if (!NSEqualRects(frame, window.frame)) [window setFrame:frame display:YES];
-        if (self.panel.visible && !window.parentWindow) [self.panel addChildWindow:window ordered:NSWindowAbove];
-        if (self.panel.visible && !window.visible) [window orderFrontRegardless];
+- (void)toggleBar:(id)sender {
+    self.collapsedPage = self.collapsedPage ? nil : self.bar[@"pageId"];
+    [self place];
+}
+
+- (void)positionButton:(OBBarButton *)button rect:(NSRect)rect {
+    NSWindow *window = button.window;
+    if (NSIsEmptyRect(rect)) {
+        if (window.parentWindow) [self.panel removeChildWindow:window];
+        [window orderOut:nil];
+        return;
     }
+    NSRect frame = [self.panel convertRectToScreen:rect];
+    if (!NSEqualRects(frame, window.frame)) [window setFrame:frame display:YES];
+}
+
+// Reserve full-size actions first. Drop labels before wrapping the actions
+// in very narrow windows. The passive space between buttons stays clickable.
+- (void)layoutInBounds:(CGRect)bounds viewport:(CGFloat)viewport screenTop:(CGFloat)top {
+    BOOL collapsed = [self.collapsedPage isEqual:self.bar[@"pageId"]];
+    NSSize action = ButtonSize(self.button), finish = ButtonSize(self.delivery);
+    CGFloat available = viewport - 12;
+    CGFloat actions = action.width + finish.width + 8;
+    CGFloat trailing = 40; // toggle and margins
+    BOOL wrap = !collapsed && 6 + actions + trailing > available;
+    CGFloat agent = MIN(160, ceil(self.agent.intrinsicContentSize.width));
+    CGFloat status = ceil(self.status.intrinsicContentSize.width);
+    CGFloat space = available - actions - trailing - 36;
+    if (space < status + 32) status = 0;
+    agent = MIN(agent, space - (status ? status + 8 : 0));
+    BOOL labels = !collapsed && !wrap && agent >= 24;
+    CGFloat start = labels ? 36 + agent + (status ? status + 8 : 0) : 6;
+    CGFloat width = collapsed ? 36 : wrap ? MAX(action.width, finish.width + 32) + 12 : start + actions + trailing;
+    CGFloat height = wrap ? 72 : 40;
+    NSRect frame = NSMakeRect(round(CGRectGetMaxX(bounds) - viewport/2 - width/2),
+                              round(top - CGRectGetMaxY(bounds) + 16), width, height);
+    if (!NSEqualRects(self.panel.frame, frame)) [self.panel setFrame:frame display:YES];
+    self.dot.hidden = self.agent.hidden = !labels;
+    self.status.hidden = !labels || !status;
+    if (labels) {
+        self.dot.frame = NSMakeRect(10,16,8,8);
+        self.agent.frame = NSMakeRect(24, floor((40-self.agent.intrinsicContentSize.height)/2), agent, self.agent.intrinsicContentSize.height);
+        self.status.frame = NSMakeRect(32+agent, floor((40-self.status.intrinsicContentSize.height)/2), status, self.status.intrinsicContentSize.height);
+    }
+    NSString *label = collapsed ? OBLocalizedString(@"Expand control bar") : OBLocalizedString(@"Collapse control bar");
+    if (![self.toggle.toolTip isEqual:label]) {
+        self.toggle.toolTip = label;
+        self.toggle.accessibilityLabel = label;
+        self.toggle.image = [NSImage imageWithSystemSymbolName:collapsed ? @"chevron.up" : @"chevron.down" accessibilityDescription:label];
+    }
+    [self positionButton:self.button rect:collapsed ? NSZeroRect :
+        NSMakeRect(start, floor((wrap ? 54 : 20) - action.height/2), action.width, action.height)];
+    [self positionButton:self.delivery rect:collapsed ? NSZeroRect :
+        NSMakeRect(wrap ? 6 : start + action.width + 8, floor((wrap ? 18 : 20) - finish.height/2), finish.width, finish.height)];
+    [self positionButton:self.toggle rect:NSMakeRect(width-32, wrap ? 4 : 6, 28, 28)];
 }
 
 - (void)place {
@@ -204,16 +243,15 @@ static NSString *Text(id value) { return [value isKindOfClass:NSString.class] ? 
                                [self.bar[@"width"] doubleValue], [self.bar[@"height"] doubleValue]);
     CGFloat viewport = MIN([self.bar[@"viewportWidth"] doubleValue], bounds.size.width);
     if (![self frontMatches:bounds] || viewport < 150 || bounds.size.height < 120) { [self hidePanels]; return; }
-    CGFloat textWidth = ceil(MIN(160, self.agent.intrinsicContentSize.width) + self.status.intrinsicContentSize.width +
-                             self.button.intrinsicContentSize.width + self.delivery.intrinsicContentSize.width + 66);
-    CGFloat width = MIN(viewport - 12, MAX(175, textWidth));
     NSScreen *primary = NSScreen.screens.firstObject;
     if (!primary) { [self hidePanels]; return; }
-    NSRect frame = NSMakeRect(round(CGRectGetMaxX(bounds) - viewport/2 - width/2),
-                              round(NSMaxY(primary.frame) - CGRectGetMaxY(bounds) + 16), width, 40);
-    if (!NSEqualRects(self.panel.frame, frame)) [self.panel setFrame:frame display:YES];
+    [self layoutInBounds:bounds viewport:viewport screenTop:NSMaxY(primary.frame)];
     if (!self.panel.visible) [self.panel orderFrontRegardless];
-    [self layoutButtons];
+    for (OBPanel *window in self.controls) {
+        if (self.collapsedPage && window != self.toggle.window) continue;
+        if (!window.parentWindow) [self.panel addChildWindow:window ordered:NSWindowAbove];
+        if (!window.visible) [window orderFrontRegardless];
+    }
 }
 
 - (void)update:(NSDictionary *)bar {
@@ -223,6 +261,7 @@ static NSString *Text(id value) { return [value isKindOfClass:NSString.class] ? 
     for (NSString *key in @[@"windowId", @"left", @"top", @"width", @"height", @"viewportWidth"]) {
         if (![bar[key] isKindOfClass:NSNumber.class] || !isfinite([bar[key] doubleValue])) { bar = nil; break; }
     }
+    if (bar && ![self.collapsedPage isEqual:bar[@"pageId"]]) self.collapsedPage = nil;
     self.bar = bar;
     self.panel.title = OBLocalizedString(@"Open Browser control bar");
     self.delivery.title = OBLocalizedString(@"Finish");
@@ -248,14 +287,10 @@ static NSString *Text(id value) { return [value isKindOfClass:NSString.class] ? 
     self.agent.toolTip = self.agent.stringValue;
     self.status.stringValue = transferring ? OBLocalizedString(@"Transferring") : human ? OBLocalizedString(@"Human in control") : states[Text(bar[@"phase"])] ?: OBLocalizedString(@"Idle");
     self.button.bezelColor = !human && !transferring && [bar[@"inputBlocked"] boolValue] ? NSColor.systemOrangeColor : nil;
-    self.button.title = human ? OBLocalizedString(@"Return to agent") : OBLocalizedString(@"Take over");
+    self.button.title = human ? OBLocalizedString(@"Hand back to agent") : OBLocalizedString(@"Take over");
     self.delivery.enabled = !transferring;
     self.button.enabled = !transferring && !self.pending;
-    for (NSUInteger i = 0; i < self.controls.count; i++) {
-        OBBarButton *button = (OBBarButton *)self.controls[i].contentView;
-        self.controls[i].ignoresMouseEvents = !button.enabled;
-        [self.slots[i] invalidateIntrinsicContentSize];
-    }
+    for (OBBarButton *button in @[self.button, self.delivery]) button.window.ignoresMouseEvents = !button.enabled;
     NSColor *color = transferring ? NSColor.systemOrangeColor : human ? NSColor.systemGreenColor : NSColor.systemBlueColor;
     self.dot.layer.backgroundColor = color.CGColor;
     if (!self.timer) {
