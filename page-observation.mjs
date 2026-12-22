@@ -12,6 +12,26 @@ export function inspectDocument(options = {}) {
   const visible = node => node.checkVisibility({visibilityProperty:true,opacityProperty:true}) &&
     node.getClientRects().length>0 && !composedMatch(node,excluded);
   const disabled = node => node.matches(':disabled') || composedMatch(node,'[aria-disabled="true" i]');
+  // Styled native dropdowns can put an opacity-zero select over a painted
+  // sibling. Keep the real select as the target, never expose the face's text.
+  function styledSelect(el) {
+    if (!(el instanceof HTMLSelectElement) || el.multiple || el.size > 1 ||
+        disabled(el) || composedMatch(el,excluded) || getComputedStyle(el).opacity !== '0' ||
+        !el.checkVisibility({visibilityProperty:true})) return false;
+    const label = el.parentElement;
+    if (!(label instanceof HTMLLabelElement) || label.control !== el || !visible(label)) return false;
+    const r = el.getBoundingClientRect();
+    const x = r.left + r.width/2, y = r.top + r.height/2;
+    if (!r.width || !r.height || el.getRootNode().elementFromPoint(x,y) !== el) return false;
+    return Array.from(label.children).some(face => {
+      if (face === el || face.matches('input,textarea,select,button,[inert],[data-open-browser-private]') ||
+          !face.checkVisibility({visibilityProperty:true,opacityProperty:true}) || !face.innerText?.trim()) return false;
+      const b = face.getBoundingClientRect();
+      return b.left < x && x < b.right && b.top < y && y < b.bottom;
+    });
+  }
+  if (options.selectTarget instanceof HTMLSelectElement) return styledSelect(options.selectTarget);
+  const visibleControl = el => visible(el) || styledSelect(el);
   const region = options.region;
   function intersects(el) {
     if(!region) return true;
@@ -357,7 +377,7 @@ export function inspectDocument(options = {}) {
     if(locator) {
       // Resolve cheap mismatches before asking Chromium for layout. Still
       // check every matching candidate so hidden duplicates stay excluded.
-      if(role!==locator.role || name!==locator.name || !visible(el) || disabled(el) || !intersects(el)) return;
+      if(role!==locator.role || name!==locator.name || !visibleControl(el) || disabled(el) || !intersects(el)) return;
       const within=semanticScope(el,locator.within);
       if(locator.within && !within) return;
       matchCount++;
@@ -387,7 +407,7 @@ export function inspectDocument(options = {}) {
     if(moreControls) break;
     if (el.localName === 'canvas' && !locator && !options.name && visible(el) && intersects(el)) hasCanvas = true;
     if(!el.matches(selector) || el.matches('input[type="hidden"]')) continue;
-    if(!locator && (!visible(el) || disabled(el) || !intersects(el))) continue;
+    if(!locator && (!visibleControl(el) || disabled(el) || !intersects(el))) continue;
     // Some component libraries paint controls without ARIA or native inputs.
     // Only infer leaf controls in a recognizable group or date picker.
     if (el.matches(radioLike) || el.matches(dateLike)) {

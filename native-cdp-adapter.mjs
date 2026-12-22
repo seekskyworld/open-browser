@@ -90,6 +90,11 @@ function keyboardTarget(tab, page, ref, binding) {
 }
 
 function nativeTargetState(kind) {
+  // Revalidate an opacity-zero select against the same label and hit-test
+  // rules at dispatch. Other actions keep the normal visibility requirement.
+  const styledSelect = kind === 'select'
+    ? `(node instanceof HTMLSelectElement && (${inspectDocument})({selectTarget:node}))`
+    : 'false';
   return `function(actionKind) {
     const node = this;
     const composedExcluded = selector => {
@@ -102,7 +107,8 @@ function nativeTargetState(kind) {
       return {code:'target_not_actionable'};
     const rect = node.getBoundingClientRect();
     const style = getComputedStyle(node);
-    if (!rect.width || !rect.height || style.visibility === 'hidden' || style.display === 'none' || Number(style.opacity) === 0)
+    if (!rect.width || !rect.height || style.visibility === 'hidden' || style.display === 'none' ||
+        (Number(style.opacity) === 0 && !${styledSelect}))
       return {code:'target_not_actionable'};
     // Label activation is semantic. Its box can contain inline caption spans
     // or overlap adjacent labels while Chromium still dispatches activation
