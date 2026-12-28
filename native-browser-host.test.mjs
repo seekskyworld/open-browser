@@ -2,7 +2,23 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import test from 'node:test';
-import { createNativeBrowserSurface, launchNativeBrowser, NativeBrowserContext, nativeStartupTimeout } from './native-browser-host.mjs';
+import { backgroundCaptureArgs, createNativeBrowserSurface, launchNativeBrowser, NativeBrowserContext, nativeStartupTimeout } from './native-browser-host.mjs';
+
+test('native power policy stays intact except for explicit Mac compatibility mode', () => {
+  const args=Object.freeze(['--enable-features=A','--disable-features=B,C']);
+  for (const platform of ['darwin','linux','win32']) {
+    for (const mode of ['','0','true','invalid'])
+      assert.equal(backgroundCaptureArgs(args,false,platform,mode),args);
+    assert.equal(backgroundCaptureArgs(args,true,platform,'1'),args);
+    if (platform!=='darwin') assert.equal(backgroundCaptureArgs(args,false,platform,'1'),args);
+  }
+  const bounded=backgroundCaptureArgs(args,false,'darwin','1');
+  assert.deepEqual(bounded,['--enable-features=A,ForceMacVSyncTimerForDebugging',
+    '--disable-features=B,C,TopChromeWebUIPrerendering']);
+  assert.deepEqual(backgroundCaptureArgs(bounded,false,'darwin','1'),bounded);
+  assert.deepEqual(backgroundCaptureArgs([],false,'darwin','1'),
+    ['--enable-features=ForceMacVSyncTimerForDebugging','--disable-features=TopChromeWebUIPrerendering']);
+});
 
 test('only translated Intel launches get the cold-start allowance and explicit budgets always win', () => {
   for (const platform of ['darwin','linux','win32']) for (const arch of ['arm64','x64']) {
@@ -29,6 +45,7 @@ test('native browser host starts Chromium, owns targets and flushes NetLog on cl
       const command = execFileSync('ps', ['-p', String(host.process.pid), '-o', 'command='], {encoding:'utf8'});
       assert.match(command, /--use-mock-keychain/);
       assert.match(command, /--password-store=basic/);
+      assert.doesNotMatch(command,/ForceMacVSyncTimerForDebugging|--disable-frame-rate-limit|--disable-renderer-backgrounding/);
     }
     const page = await host.createTarget('data:text/html,<title>native</title><button>Run</button>');
     for (let attempt = 0; attempt < 40 && !(await page.title()); attempt++) await new Promise(resolve => setTimeout(resolve, 25));
@@ -148,6 +165,7 @@ test('macOS desktop keeps a new profile on the system Keychain and does not swit
   const dir=await mkdtemp(join(tmpdir(),'ob-storage-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
   const env={...process.env,OPEN_BROWSER_STATE_DIR:dir,OPEN_BROWSER_BUILD_PROFILE:'dev',OPEN_BROWSER_PROFILE:'default'};
+  delete env.OPEN_BROWSER_TEST_ENGINE;
   const setup=()=>execFileSync(process.execPath,['--input-type=module','-e',
     `import {preparePersistentProfile,persistentProfile} from '${new URL('./native-browser-config.mjs',import.meta.url)}';
      await preparePersistentProfile();console.log(persistentProfile)`],{env,encoding:'utf8'}).trim();

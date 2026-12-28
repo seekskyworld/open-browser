@@ -9,22 +9,14 @@ import test from 'node:test';
 import { chromiumBuild, chromiumRevision, chromiumVersion } from './chromium-metadata.mjs';
 import { launchBrowser, runBatch } from './control.mjs';
 
-test('all installers use pinned Chromium archives with platform-specific layouts', () => {
-  const hashes = new Set();
-  for (const [platform, arch, bucket, root, executable] of [
-    ['darwin', 'arm64', 'Mac_Arm', 'chrome-mac', 'Chromium.app/Contents/MacOS/Chromium'],
-    ['darwin', 'x64', 'Mac', 'chrome-mac', 'Chromium.app/Contents/MacOS/Chromium'],
-    ['linux', 'x64', 'Linux_x64', 'chrome-linux', 'chrome'],
-    ['win32', 'x64', 'Win_x64', 'chrome-win', 'chrome.exe'],
-  ]) {
-    const spec = chromiumBuild(platform, arch);
-    assert.equal(spec.url, `https://storage.googleapis.com/chromium-browser-snapshots/${bucket}/${chromiumRevision}/${root}.zip`);
-    assert.equal(spec.root, root);
-    assert.equal(spec.executable, executable);
-    assert.match(spec.sha256, /^[a-f0-9]{64}$/);
-    hashes.add(spec.sha256);
+test('source builds use different pinned paths for each target', () => {
+  for (const target of ['darwin-arm64','darwin-x64','linux-x64','win32-x64']) {
+    const spec = chromiumBuild(...target.split('-'));
+    const id = chromiumVersion+'-r'+chromiumRevision+'-'+target;
+    assert.equal(spec.directory,'chromium-'+id);
+    assert.equal(spec.manifest,'engine-'+id+'.json');
+    assert.equal(spec.url,undefined);
   }
-  assert.equal(hashes.size, 4);
   assert.throws(() => chromiumBuild('linux', 'ia32'), /unsupported/i);
 });
 

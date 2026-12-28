@@ -12,8 +12,10 @@ Object.assign(process.env, {
   [profile === 'dev' ? 'OPEN_BROWSER_LOCAL_DEV' : 'OPEN_BROWSER_STABLE_SOURCE']:'1',
 });
 const root = fileURLToPath(new URL('../',import.meta.url));
+const {ensureEngine} = await import('./ensure-engine.mjs');
+const bundle = await ensureEngine();
 const {wakeExisting} = await import('../paths.mjs');
-if (await wakeExisting()) process.exit(0);
+if (await wakeExisting(1000,true)) process.exit(0);
 await import('./prebuild.mjs');
 const options = {cwd:root, stdio:'inherit'};
 if (process.platform === 'darwin') {
@@ -22,7 +24,7 @@ if (process.platform === 'darwin') {
   try {
     execFileSync('xcrun',['clang','-DOB_SOURCE','-fobjc-arc','-O2','-framework','AppKit',
       '-framework','CoreGraphics','desktop/Launcher.m','desktop/OBControlBar.m','-o',launcher],options);
-    execFileSync(launcher,[process.execPath],options);
+    execFileSync(launcher,[process.execPath,path.join(bundle,'Contents/Resources/app/.open-browser/engine')],options);
   } finally { rmSync(dir,{recursive:true,force:true}); }
 } else {
   execFileSync(process.execPath,['service.mjs','--chromium'],options);

@@ -1,3 +1,4 @@
+import { checkMacBundle } from '../runtime.mjs';
 import { t } from "../i18n.mjs";
 import { execFileSync } from 'node:child_process';
 import { access } from 'node:fs/promises';
@@ -70,6 +71,7 @@ async function main() {
   const parsed = releasePaths(argv);
   await requirePath(parsed.app, t("Application"));
   if (!parsed.app.endsWith('.app')) throw new Error(t("Select an .app bundle for notarization."));
+  await checkMacBundle(parsed.app,parsed.app.endsWith('-x64.app') ? 'x64' : 'arm64','stable');
   run('/usr/bin/codesign', ['--verify', '--strict', '--deep', '--verbose=2', parsed.app]);
 
   const credentials = notaryCredentials();

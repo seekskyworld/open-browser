@@ -166,7 +166,11 @@ static NSString *Text(id value) { return [value isKindOfClass:NSString.class] ? 
 
 - (BOOL)frontMatches:(CGRect)bounds {
     NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+#ifdef OB_SOURCE
+    BOOL dev = [NSProcessInfo.processInfo.environment[@"OPEN_BROWSER_BUILD_PROFILE"] isEqual:@"dev"];
+#else
     BOOL dev = [NSBundle.mainBundle.bundleIdentifier isEqual:@"local.open-browser.desktop-dev"];
+#endif
     NSString *engineID = dev ? @"local.open-browser-dev.chromium" : @"local.open-browser.chromium";
     if (![front.bundleIdentifier isEqual:engineID] || front.hidden) return NO;
     NSString *path = front.executableURL.URLByResolvingSymlinksInPath.path;

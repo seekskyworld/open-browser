@@ -1,3 +1,4 @@
+import { checkMacBundle } from '../runtime.mjs';
 import { t } from "../i18n.mjs";
 import { spawnSync } from 'node:child_process';
 import { access, readFile } from 'node:fs/promises';
@@ -13,6 +14,7 @@ async function main() {
   const { app, zip, dmg } = releasePaths(process.argv.slice(2), { verify: true });
   await access(app);
   if (!app.endsWith('.app')) throw new Error(t("Select an .app bundle for verification."));
+  await checkMacBundle(app,app.endsWith('-x64.app') ? 'x64' : 'arm64','stable');
   run('/usr/bin/codesign', ['--verify', '--strict', '--deep', '--verbose=2', app]);
   const details = spawnSync('/usr/bin/codesign', ['-d', '--verbose=4', app], { encoding: 'utf8' });
   if (details.status !== 0) throw new Error(details.stderr || t("Could not read the application signature."));

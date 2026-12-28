@@ -1,86 +1,84 @@
-import { t } from "./i18n.mjs";
-import { execFileSync } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
-import { copyFile, readFile, realpath, rename, writeFile, mkdir, rm } from 'node:fs/promises';
-import { createReadStream } from 'node:fs';
+import {createHash} from 'node:crypto';
+import {createReadStream, existsSync} from 'node:fs';
+import {readFile, realpath, stat, writeFile} from 'node:fs/promises';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import { chromiumBuild } from './chromium-metadata.mjs';
+import {fileURLToPath, pathToFileURL} from 'node:url';
+import {buildProfile} from './build-profile.mjs';
+import {chromiumBuild, chromiumVersion} from './chromium-metadata.mjs';
+import {patches} from './engine-patches.mjs';
 
-const engineDir = fileURLToPath(new URL('./.open-browser/engine/', import.meta.url));
-function targetArch() {
-  return process.env.OPEN_BROWSER_TARGET_ARCH?.trim() || process.arch;
+const root = fileURLToPath(new URL('./',import.meta.url));
+const bundled = existsSync(path.join(root,'.open-browser-build-profile'));
+export const engineDir = path.join(root,'.open-browser','engine',bundled ? '' : buildProfile);
+const checked = new Map();
+
+async function fingerprint(file, marker, platform, arch) {
+  const info = await stat(file,{bigint:true});
+  const key = [info.dev,info.ino,info.size,info.mtimeNs,info.ctimeNs,marker,platform,arch].join(':');
+  if (checked.get(file)?.key === key) return checked.get(file).digest;
+  const hash = createHash('sha256');
+  let found = !marker, tail = Buffer.alloc(0), first = true;
+  for await (const chunk of createReadStream(file,{highWaterMark:1024*1024})) {
+    if (first) {
+      first = false;
+      const valid = platform === 'darwin' ? chunk.readUInt32LE() === 0xfeedfacf &&
+        chunk.readUInt32LE(4) === (arch === 'arm64' ? 0x0100000c : 0x01000007) :
+        platform === 'linux' ? chunk.toString('hex',0,6) === '7f454c460201' && chunk.readUInt16LE(18) === 62 :
+        chunk.toString('ascii',0,2) === 'MZ' && chunk.readUInt32LE(chunk.readUInt32LE(60)) === 0x4550 &&
+        chunk.readUInt16LE(chunk.readUInt32LE(60)+4) === 0x8664;
+      if (!valid) throw new Error('Wrong Chromium architecture: ' + file);
+    }
+    hash.update(chunk);
+    if (!found) {
+      found = chunk.includes(marker) || Buffer.concat([tail,chunk.subarray(0,marker.length)]).includes(marker);
+      tail = chunk.subarray(-marker.length);
+    }
+  }
+  if (first || !found) throw new Error('Missing current Chromium patch marker: ' + file);
+  const digest = hash.digest('hex');
+  checked.set(file,{key,digest});
+  return digest;
+}
+
+// Derive paths and patch identity independently of the on-disk manifest.
+export async function checkEngine(dir,{platform=process.platform,arch=process.arch,profile=buildProfile,
+  branded=false,seal=false}={}) {
+  const build = chromiumBuild(platform,arch);
+  const base = await realpath(dir);
+  const mac = platform === 'darwin';
+  const executable = mac && branded ?
+    'open-browser'+(profile === 'dev' ? '-dev' : '')+'.app/Contents/MacOS/open-browser' : build.executable;
+  const binary = path.join(base,build.directory,executable);
+  const core = mac ? path.resolve(binary,'../../Frameworks/Chromium Framework.framework/Versions',chromiumVersion,'Chromium Framework') :
+    platform === 'win32' ? path.join(path.dirname(binary),'chrome.dll') : binary;
+  const {marker} = patches(platform,profile);
+  const manifest = path.join(base,build.manifest);
+  const entry = {profileVersion:2, executable:path.relative(base,binary).split(path.sep).join('/'),profile,marker};
+  const saved = seal ? null : JSON.parse(await readFile(manifest,'utf8'));
+  if (!seal && Object.keys(entry).some(k=>entry[k] !== saved?.[k])) throw new Error('Outdated or unpatched Chromium manifest');
+  const hashes = [];
+  for (const file of new Set([binary,core])) {
+    if (await realpath(file) !== file) throw new Error('Unexpected Chromium symlink: '+file);
+    hashes.push(await fingerprint(file,file === core ? marker : '',platform,arch));
+  }
+  if (seal) await writeFile(manifest,JSON.stringify({...entry,hashes})+'\n');
+  else if (JSON.stringify(hashes) !== JSON.stringify(saved.hashes)) throw new Error('Chromium integrity check failed');
+  return binary;
+}
+
+export function checkMacBundle(app,arch=process.arch,profile=buildProfile) {
+  return checkEngine(path.join(app,'Contents/Resources/app/.open-browser/engine'),{platform:'darwin',arch,profile,branded:true});
 }
 
 export async function engineExecutable() {
-  const arch = targetArch();
-  if (process.platform === 'darwin' && !['arm64', 'x64'].includes(arch))
-    throw new Error(t("macOS engine builds require arm64 or x64."));
-  try {
-    // Older installations can coexist while a new build is staged.
-    const {manifest: name} = chromiumBuild(process.platform, arch);
-    const entry = JSON.parse(await readFile(path.join(engineDir, name), 'utf8'));
-    const executable = await realpath(path.join(engineDir, entry.executable));
-    const relative = path.relative(await realpath(engineDir), executable);
-    if (!relative || relative.startsWith('..' + path.sep) || path.isAbsolute(relative))
-      throw new Error('Invalid engine path');
-    return executable;
-  } catch {
-    throw new Error(t('open-browser engine unavailable. Run npm run browser:install.'));
-  }
-}
-
-async function verified(file, sha256) {
-  const hash = createHash('sha256');
-  for await (const chunk of createReadStream(file)) hash.update(chunk);
-  return hash.digest('hex') === sha256;
-}
-
-async function install() {
-  if (process.platform === 'darwin' && targetArch() !== process.arch)
-    throw new Error(t("This Node process is {0}. Install the {1} engine on matching macOS hardware or with x64 Node under Rosetta.", process.arch, targetArch()));
-  const build = chromiumBuild(process.platform, targetArch());
-  const temporary = path.join(engineDir, '.download-' + randomUUID());
-  const archive = path.join(temporary, build.archive);
-  await mkdir(temporary, { recursive: true });
-  try {
-    const cached = path.join(engineDir, '../build-cache/portable', build.archive);
-    if (await verified(cached, build.sha256).catch(() => false)) {
-      await copyFile(cached, archive);
-    } else {
-      execFileSync('curl', ['--fail', '--location', '--retry', '2', '--output', archive, build.url], { stdio: 'inherit' });
-    }
-    if (!await verified(archive, build.sha256)) throw new Error('SHA-256 mismatch: ' + build.archive);
-    if (process.platform === 'win32')
-      execFileSync('tar.exe', ['-xf', archive, '-C', temporary], { stdio: 'inherit' });
-    else execFileSync('unzip', ['-q', archive, '-d', temporary], { stdio: 'inherit' });
-    const root = path.join(temporary, build.root);
-    await realpath(path.join(root, build.executable));
-    const destination = path.join(engineDir, build.directory);
-    if (process.platform === 'win32') {
-      const { brandWindowsIcons } = await import('./desktop/brand-windows-icons.mjs');
-      await brandWindowsIcons(root);
-    }
-    // Keep the old install intact until extraction and branding have succeeded.
-    const previous = path.join(temporary, 'previous');
-    try { await rename(destination, previous); }
-    catch (error) { if (error.code !== 'ENOENT') throw error; }
-    try { await rename(root, destination); }
-    catch (error) {
-      await rename(previous, destination).catch(() => {});
-      throw error;
-    }
-    const copied = path.join(destination, build.executable);
-    const executable = path.relative(engineDir, copied);
-    const manifest = path.join(engineDir, build.manifest);
-    const temp = manifest + '.' + randomUUID();
-    await writeFile(temp, JSON.stringify({ executable, profileVersion: 2 }) + '\n', { flag: 'wx' });
-    await rename(temp, manifest);
-  } finally {
-    await rm(temporary, { recursive: true, force: true });
+  try { return await checkEngine(engineDir,{branded:bundled}); }
+  catch (cause) {
+    throw new Error('Patched Chromium required. '+(bundled ? 'Reinstall Open Browser.' :
+      'Set CHROMIUM_SRC and run npm run browser:install.'),{cause});
   }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  await install();
+  if (bundled) console.log(await engineExecutable());
+  else console.log(await (await import('./desktop/build-engine.mjs')).prepareEngine());
 }

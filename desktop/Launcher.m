@@ -19,7 +19,7 @@
 #ifdef OB_SOURCE
     NSURL *app = [NSURL fileURLWithPath:NSFileManager.defaultManager.currentDirectoryPath isDirectory:YES];
     NSURL *node = [NSURL fileURLWithPath:NSProcessInfo.processInfo.arguments[1]];
-    NSURL *engine = [NSURL fileURLWithPath:@"/Applications/open-browser.app/Contents/Resources/app/.open-browser/engine"];
+    NSURL *engine = [NSURL fileURLWithPath:NSProcessInfo.processInfo.arguments[2]];
     NSString *language = NSLocale.preferredLanguages.firstObject;
 #else
     NSURL *resources = NSBundle.mainBundle.resourceURL;

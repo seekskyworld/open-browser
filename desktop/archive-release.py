@@ -60,7 +60,7 @@ def create_snapshot():
 
 def packaged_paths(source, mac_app):
     common = {name: 'app/' + name for name in source if
-              (('/' not in name and name.endswith('.mjs')) or name.startswith(('browser-extension/', 'studio/', 'skills/')))
+              (('/' not in name and name.endswith('.mjs')) or name.startswith(('browser-extension/', 'studio/', 'skills/', 'desktop/patches/')))
               and not name.endswith('.test.mjs')}
     for name in ('package.json', 'package-lock.json'):
         common[name] = 'app/' + name

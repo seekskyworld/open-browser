@@ -43,7 +43,7 @@ export function nestedCodePaths(bundle) {
   ];
 }
 
-function signCode(path, identity, preserveEntitlements = false) {
+export function signCode(path, identity, preserveEntitlements = false) {
   const timestamp = process.env.OPEN_BROWSER_CODESIGN_TIMESTAMP === 'none'
     ? '--timestamp=none'
     : '--timestamp';

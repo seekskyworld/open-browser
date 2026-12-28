@@ -3,10 +3,11 @@ import { execFileSync } from 'node:child_process';
 import { copyFile, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { copyApplication, fileSha256, root } from './package-assets.mjs';
-import { engineExecutable } from '../runtime.mjs';
-import { signBundle, signingIdentity, verifyUpgrade } from './sign.mjs';
+import { checkEngine } from '../runtime.mjs';
+import { signCode, signBundle, signingIdentity, verifyUpgrade } from './sign.mjs';
 import { isDevelopmentBuild } from '../build-profile.mjs';
-import { chromiumBuild } from '../chromium-metadata.mjs';
+import { chromiumBuild, chromiumVersion } from '../chromium-metadata.mjs';
+import { prepareEngine } from './build-engine.mjs';
 
 const archOption = process.argv.findIndex(value => value === '--arch');
 const requestedArch = archOption >= 0 ? process.argv[archOption + 1] : process.env.OPEN_BROWSER_TARGET_ARCH || process.arch;
@@ -20,9 +21,10 @@ if (archOption >= 0 && !requestedArch) throw new Error(t("--arch requires arm64 
 if (requestedArch !== process.arch)
   throw new Error(t("This Node process is {0}. Build {1} on matching macOS hardware, with x64 Node under Rosetta, or on an x64 CI runner.", process.arch, requestedArch));
 process.env.OPEN_BROWSER_TARGET_ARCH = requestedArch;
+const engineSource = await prepareEngine();
 await import('./prebuild.mjs');
 const identity = signingIdentity();
-await engineExecutable();
+const build = chromiumBuild(process.platform, requestedArch);
 const out = path.join(root, 'dist');
 const cache = path.join(root, '.open-browser', 'build-cache');
 await mkdir(out, { recursive: true });
@@ -71,32 +73,39 @@ try {
   await writeFile(path.join(app, '.open-browser-build-profile'), (isDevelopmentBuild ? 'dev' : 'stable') + '\n');
   const engine = path.join(app, '.open-browser', 'engine');
   await mkdir(engine, { recursive: true });
-  const sourceEngine = path.join(root, '.open-browser', 'engine');
-  const executable = path.relative(sourceEngine, await engineExecutable());
-  const platformDirectory = path.dirname(path.resolve(sourceEngine, executable, '../../..'));
-  const packagedDirectory = path.join(engine,path.relative(sourceEngine,platformDirectory));
-  await mkdir(path.dirname(packagedDirectory),{recursive:true});
-  copyTree(platformDirectory,packagedDirectory);
+  const packagedDirectory = path.join(engine, build.directory);
+  await mkdir(packagedDirectory, {recursive:true});
+  const originalBundle = path.join(packagedDirectory, 'Chromium.app');
+  copyTree(path.resolve(engineSource, '../../..'), originalBundle);
   // Brand the packaged browser, which owns the visible window and Dock entry.
-  const originalBinary = path.join(engine, executable);
-  const originalBundle = path.resolve(path.dirname(originalBinary), '../..');
   const browserName = isDevelopmentBuild ? 'open-browser-dev.app' : 'open-browser.app';
   const browserBundle = path.join(path.dirname(originalBundle), browserName);
   await rename(originalBundle, browserBundle);
   const binary = path.join(browserBundle, 'Contents/MacOS/open-browser');
-  await rename(path.join(path.dirname(binary), path.basename(originalBinary)), binary);
+  await rename(path.join(path.dirname(binary), path.basename(engineSource)), binary);
   const plist = path.join(browserBundle, 'Contents/Info.plist');
   for (const key of ['CFBundleName', 'CFBundleDisplayName', 'CFBundleExecutable'])
     execFileSync('plutil', ['-replace', key, '-string', 'open-browser', plist]);
   execFileSync('plutil', ['-replace', 'CFBundleIdentifier', '-string', isDevelopmentBuild ? 'local.open-browser-dev.chromium' : 'local.open-browser.chromium', plist]);
   execFileSync('python3', [path.join(root, 'desktop/brand-locales.py'), browserBundle], { stdio: 'inherit' });
-  execFileSync('python3', [path.join(root, 'desktop/brand-keychain.py'), browserBundle], { stdio: 'inherit' });
+  {
+    const framework = path.join(browserBundle, 'Contents/Frameworks/Chromium Framework.framework/Versions',
+      chromiumVersion, 'Chromium Framework');
+    const original = path.join(path.resolve(engineSource, '../../..'), path.relative(browserBundle, framework));
+    if (await fileSha256(framework) !== await fileSha256(original))
+      throw new Error('The staged framework differs from the local Chromium build.');
+    execFileSync('xcrun', ['lipo', '-verify_arch', compilerArch, framework]);
+    execFileSync('python3', [path.join(root, 'desktop/brand-keychain.py'), browserBundle]);
+  }
   execFileSync('python3', [path.join(root, 'desktop/brand-macos-icons.py'), browserBundle], { stdio: 'inherit' });
+  signCode(path.join(resources,'node/bin/node'),identity);
   signBundle(browserBundle, identity, true);
-  const {manifest} = chromiumBuild(process.platform, requestedArch);
-  await writeFile(path.join(engine, manifest), JSON.stringify({ executable: path.relative(engine, binary), profileVersion: 2 }) + '\n');
-  signBundle(bundle, identity);
-const outputName = isDevelopmentBuild ? 'open-browser-dev.app' : requestedArch === 'arm64' ? 'open-browser.app' : 'open-browser-x64.app';
+  // Seal after nested signing. Re-signing the framework would invalidate its digest.
+  await checkEngine(engine,{branded:true,seal:true});
+  signCode(bundle,identity);
+  execFileSync('/usr/bin/codesign',['--verify','--strict','--deep',bundle],{stdio:'inherit'});
+  await checkEngine(engine,{branded:true});
+  const outputName = isDevelopmentBuild ? 'open-browser-dev.app' : requestedArch === 'arm64' ? 'open-browser.app' : 'open-browser-x64.app';
   const target = path.join(out, outputName);
   const priorEngine = path.join(target, 'Contents/Resources/app/.open-browser/engine');
   const entries = await readdir(priorEngine).catch(e => { if (e.code === 'ENOENT') return []; throw e; });
