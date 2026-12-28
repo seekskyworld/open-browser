@@ -1,0 +1,32 @@
+diff --git a/content/browser/web_contents/web_contents_impl.cc b/content/browser/web_contents/web_contents_impl.cc
+--- a/content/browser/web_contents/web_contents_impl.cc
++++ b/content/browser/web_contents/web_contents_impl.cc
+@@ -2926,8 +2926,9 @@
+     if (auto* wake_lock_context = GetWakeLockContext()) {
+       auto receiver = capture_wake_lock_.BindNewPipeAndPassReceiver();
+       wake_lock_context->GetWakeLock(
+-          device::mojom::WakeLockType::kPreventDisplaySleepAllowDimming,
+-          device::mojom::WakeLockReason::kOther, "Capturing",
++          device::mojom::WakeLockType::kPreventAppSuspension,
++          device::mojom::WakeLockReason::kOther,
++          "OPEN_BROWSER_CAPTURE_BUILD",
+           std::move(receiver));
+     }
+   }
+@@ -2937,6 +2938,16 @@
+   }
+ 
+   UpdateVisibilityAndNotifyPageAndView(GetVisibility(), is_activity);
++
++  // Aura holds the video capture lock until the last capturer exits.
++  // Request the first frame even if the window was previously occluded.
++  if (stay_awake && stay_awake_capturer_count_ == 1) {
++    auto* view =
++        static_cast<RenderWidgetHostViewBase*>(GetRenderWidgetHostView());
++    if (auto* compositor = view ? view->GetCompositor() : nullptr) {
++      compositor->ScheduleFullRedraw();
++    }
++  }
+ 
+   return base::ScopedClosureRunner(base::BindOnce(
+       &WebContentsImpl::DecrementCapturerCount, weak_factory_.GetWeakPtr(),

@@ -1,0 +1,157 @@
+Chromium 161.0.8217.0 (9e1c716984a430f19d25b9f7ba02dc99d01f1a30)
+https://chromium.googlesource.com/chromium/src/+/9e1c716984a430f19d25b9f7ba02dc99d01f1a30/components/viz/service/frame_sinks/external_begin_frame_source_mac.cc
+
+Use the compositor's existing no-display fallback only while a WebContents
+capture handle requesting wakefulness is alive. The scope is a compositor,
+which can be shared by tabs. Does not change unrelated display clocks.
+Test with compositor_unittests --gtest_filter=CompositorTestWithMessageLoop.CaptureClockRestoresLatestDisplay
+
+diff --git a/content/browser/web_contents/web_contents_impl.cc b/content/browser/web_contents/web_contents_impl.cc
+index e582edb..073ed46 100644
+--- a/content/browser/web_contents/web_contents_impl.cc
++++ b/content/browser/web_contents/web_contents_impl.cc
+@@ -2927,7 +2927,8 @@
+       auto receiver = capture_wake_lock_.BindNewPipeAndPassReceiver();
+       wake_lock_context->GetWakeLock(
+           device::mojom::WakeLockType::kPreventDisplaySleepAllowDimming,
+-          device::mojom::WakeLockReason::kOther, "Capturing",
++          device::mojom::WakeLockReason::kOther,
++          "OPEN_BROWSER_CAPTURE_BUILD",
+           std::move(receiver));
+     }
+   }
+@@ -2939,7 +2940,24 @@ base::ScopedClosureRunner WebContentsImpl::IncrementCapturerCount(
+   UpdateVisibilityAndNotifyPageAndView(GetVisibility(), is_activity);
+ 
+-  return base::ScopedClosureRunner(base::BindOnce(
+-      &WebContentsImpl::DecrementCapturerCount, weak_factory_.GetWeakPtr(),
+-      stay_hidden, stay_awake, is_activity));
++  auto release = base::BindOnce(&WebContentsImpl::DecrementCapturerCount,
++                                weak_factory_.GetWeakPtr(), stay_hidden,
++                                stay_awake, is_activity);
++#if BUILDFLAG(IS_MAC)
++  // Both Page.captureScreenshot and the target-tab recorder hold this handle.
++  // Acquire after visibility update so a hidden tab has a compositor.
++  if (stay_awake) {
++    auto* view =
++        static_cast<RenderWidgetHostViewBase*>(GetRenderWidgetHostView());
++    if (auto* compositor = view ? view->GetCompositor() : nullptr) {
++      return base::ScopedClosureRunner(base::BindOnce(
++          [](base::ScopedClosureRunner clock, base::OnceClosure release) {
++            clock.RunAndReset();
++            std::move(release).Run();
++          },
++          compositor->AcquireCaptureClock(), std::move(release)));
++    }
++  }
++#endif
++  return base::ScopedClosureRunner(std::move(release));
+ }
+ 
+diff --git a/ui/compositor/compositor.cc b/ui/compositor/compositor.cc
+index fe5833e..37e47fe 100644
+--- a/ui/compositor/compositor.cc
++++ b/ui/compositor/compositor.cc
+@@ -372,5 +372,5 @@ void Compositor::SetLayerTreeFrameSink(
+     display_private_->SetOutputIsSecure(output_is_secure_);
+ #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+-    display_private_->SetVSyncDisplayID(display_id_);
++    display_private_->SetVSyncDisplayID(EffectiveVSyncDisplayID());
+ #endif
+     if (has_vsync_params_) {
+@@ -554,8 +554,19 @@ void Compositor::SetVSyncDisplayID(const int64_t display_id,
+ 
+   if (display_private_) {
+-    display_private_->SetVSyncDisplayID(display_id);
++    display_private_->SetVSyncDisplayID(EffectiveVSyncDisplayID());
+   }
+ }
+ 
++int64_t Compositor::EffectiveVSyncDisplayID() const {
++#if BUILDFLAG(IS_MAC)
++  // A missing display selects the bounded timer in ExternalBeginFrameSourceMac
++  // and flushes outstanding DisplayLink swaps on the GPU presentation path.
++  if (capture_clock_users_ != 0) {
++    return display::kInvalidDisplayId;
++  }
++#endif
++  return display_id_;
++}
++
+ int64_t Compositor::display_id() const {
+   return display_id_;
+@@ -564,4 +575,19 @@ int64_t Compositor::display_id() const {
+ 
+ #if BUILDFLAG(IS_MAC)
++base::ScopedClosureRunner Compositor::AcquireCaptureClock() {
++  if (++capture_clock_users_ == 1 && display_private_) {
++    display_private_->SetVSyncDisplayID(EffectiveVSyncDisplayID());
++  }
++  return base::ScopedClosureRunner(base::BindOnce(
++      &Compositor::ReleaseCaptureClock, weak_ptr_factory_.GetWeakPtr()));
++}
++
++void Compositor::ReleaseCaptureClock() {
++  CHECK_GT(capture_clock_users_, 0u);
++  if (--capture_clock_users_ == 0 && display_private_) {
++    display_private_->SetVSyncDisplayID(EffectiveVSyncDisplayID());
++  }
++}
++
+ void Compositor::UpdateRefreshRate(float refresh_rate) {
+   if (refresh_rate <= 0 ||
+diff --git a/ui/compositor/compositor.h b/ui/compositor/compositor.h
+index 14fdcfe..5cd11d6 100644
+--- a/ui/compositor/compositor.h
++++ b/ui/compositor/compositor.h
+@@ -254,4 +254,9 @@ class COMPOSITOR_EXPORT Compositor
+ 
+ #if BUILDFLAG(IS_MAC)
++  // Keep the real display ID for monitor changes and restore it on last release.
++  [[nodiscard]] base::ScopedClosureRunner AcquireCaptureClock();
++  int64_t capture_display_id_for_testing() const {
++    return EffectiveVSyncDisplayID();
++  }
+   void UpdateRefreshRate(float refresh_rate);
+ #endif
+@@ -652,4 +657,10 @@ class COMPOSITOR_EXPORT Compositor
+ 
+ #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
++  int64_t EffectiveVSyncDisplayID() const;
++#if BUILDFLAG(IS_MAC)
++  void ReleaseCaptureClock();
++  size_t capture_clock_users_ = 0;
++#endif
++
+   // Current display ID for the screen.
+   int64_t display_id_ = display::kInvalidDisplayId;
+diff --git a/ui/compositor/compositor_unittest.cc b/ui/compositor/compositor_unittest.cc
+index fdfb6f5..acf1b61 100644
+--- a/ui/compositor/compositor_unittest.cc
++++ b/ui/compositor/compositor_unittest.cc
+@@ -241,4 +241,25 @@ TEST_F(CompositorTestWithMockedTime, AnimationObserverResetAfterResume) {
+ }
+ 
++#if BUILDFLAG(IS_MAC)
++TEST_F(CompositorTestWithMessageLoop, CaptureClockRestoresLatestDisplay) {
++  compositor()->SetVSyncDisplayID(1);
++  EXPECT_EQ(1, compositor()->capture_display_id_for_testing());
++  auto video = compositor()->AcquireCaptureClock();
++  auto screenshot = compositor()->AcquireCaptureClock();
++  EXPECT_EQ(display::kInvalidDisplayId,
++            compositor()->capture_display_id_for_testing());
++  compositor()->SetVSyncDisplayID(2);
++  EXPECT_EQ(2, compositor()->display_id());
++  video.RunAndReset();
++  EXPECT_EQ(display::kInvalidDisplayId,
++            compositor()->capture_display_id_for_testing());
++  screenshot.RunAndReset();
++  EXPECT_EQ(2, compositor()->capture_display_id_for_testing());
++  auto late_release = compositor()->AcquireCaptureClock();
++  DestroyCompositor();
++  late_release.RunAndReset();
++}
++#endif
++
+ TEST_F(CompositorTestWithMessageLoop, ShouldUpdateDisplayProperties) {
+   auto root_layer = std::make_unique<LayerSolidColor>();
