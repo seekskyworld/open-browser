@@ -103,6 +103,7 @@ test('a CLI-created page survives process exit and can be observed by an authori
       await assert.rejects(openExisting(),{code:'workspace_not_found'});
       await cli('admin.grant',{...scope,permission:'read'},stateDir);
       await assert.rejects(openExisting(),{code:'forbidden'});
+      await assert.rejects(reader.page({method:'recordVisual',params:{...handle,action:'start'}}),{code:'forbidden'});
       assert.equal((await reader.workspace({method:'getWorkspace'})).length,1);
       assert.equal((await reader.workspace({method:'getWorkspace',params:{workspaceId:handle.workspaceId}})).pages.length,1);
       const deniedUpload=await readerMcp.callTool({name:'files',arguments:{method:'prepareUpload',params:fileArgs}});
@@ -137,6 +138,15 @@ test('a CLI-created page survives process exit and can be observed by an authori
     } finally { await readerMcp.close(); }
     const quick = await cli('open',{name:'快捷入口授权',url:app.studio.demoUrl},stateDir);
     assert.equal((await cli('captureVisual',{workspaceId:quick.workspaceId,pageId:quick.pageId,region},stateDir)).mimeType,'image/png');
+    const start=await mcp.callTool({name:'page',arguments:{method:'recordVisual',params:{...quick,action:'start'}}});
+    assert.ok(!start.isError,start.content[0].text);
+    const {recordingId,audio}=JSON.parse(start.content[0].text);
+    assert.equal(audio,true);
+    await new Promise(resolve=>setTimeout(resolve,1100));
+    const clip=await cli('recordVisual',{...quick,action:'stop',recordingId},stateDir);
+    assert.equal(clip.state,'completed',JSON.stringify(clip));
+    assert.equal(clip.mimeType,'video/mp4');
+    assert.equal(clip.audio,true);
     await cli('closeWorkspace',{workspaceId:quick.workspaceId},stateDir);
     const listing = await mcp.listTools();
     for (const name of ['takeControl', 'returnToAgent', 'setCredential', 'previewPage', 'showPage']) {

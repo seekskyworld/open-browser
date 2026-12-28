@@ -2,7 +2,7 @@
 
 ## Calling methods
 
-Local Chromium uses native CDP. SDK, CLI, MCP and service share seven tools. Call `open`, `observe` and `act` directly. Use `workspace` for tabs and tasks, `page` for canvas data, dialogs and screenshots, `files` for transfers and `activity` for capabilities, events and receipts. Send one JSON line per CLI session request, e.g. `{"id":1,"method":"workspace","params":{"method":"getWorkspace"}}`. Keep the same profile and identity. Use `--schema` for groups and send `{"method":"getWorkspace","describe":true}` to `workspace` for parameters.
+Local Chromium uses native CDP. SDK, CLI, MCP and service share seven tools. Call `open`, `observe` and `act` directly. Use `workspace` for tabs and tasks, `page` for canvas data, dialogs, screenshots and recordings, `files` for transfers and `activity` for capabilities, events and receipts. Send one JSON line per CLI session request, e.g. `{"id":1,"method":"workspace","params":{"method":"getWorkspace"}}`. Keep the same profile and identity. Use `--schema` for groups and send `{"method":"getWorkspace","describe":true}` to `workspace` for parameters.
 
 - **User tab** — run `listOrdinaryTabs` in the desktop profile. Match the requested title and origin. If ambiguous, clarify. Call `createWorkspace` with a name, then `moveTabToWorkspace` with `workspaceId` and the listed `tabId`. Use the returned page handle. Re-list after navigation. For manual assignment, users can name a new task or choose an empty one via **Give to Agent**. Find the new task in `getWorkspace` or use `waitForEvent` with `kind:"page_bound"` and the saved task cursor.
 
@@ -101,3 +101,15 @@ Look for a radio control and its checked state. Use the complete ISO date as the
 A hidden tab may pause a calendar animation while its opacity is still zero. Select the original tab within its browser window and observe again once the animation finishes. Avoid toggling the picker repeatedly or guessing date coordinates.
 
 When `overview.visibility` is `hidden` and a background animation blocks a control, use workspace → `reattachPage` with the original workspaceId, pageId and `activate: {documentId, controlGeneration}` from the latest observation. Check for `visible` and observe again after the animation. By default reattachment does not switch tabs. Human-controlled pages stay under human control.
+
+## Tab recording
+
+Use `page` with `recordVisual` on an agent-controlled tab with task control access. The MP4 includes the target tab’s audio by default. The recorder does not access the microphone, other tabs or the system mix. Visual masking does not filter audio from embedded content. Pass `audio: false` at start for silent video. The returned `audio` flag indicates whether an audio track is included. A quiet page can produce a silent track. Chromium may report it as visible while recording. Use a unique returned ID to check or stop that clip. Examples for the CLI session follow.
+
+```jsonl
+{"id":1,"method":"page","params":{"method":"recordVisual","params":{"workspaceId":"w","pageId":"p","action":"start","durationMs":10000,"fps":30}}}
+{"id":2,"method":"page","params":{"method":"recordVisual","params":{"workspaceId":"w","pageId":"p","action":"status","recordingId":"r"}}}
+{"id":3,"method":"page","params":{"method":"recordVisual","params":{"workspaceId":"w","pageId":"p","action":"stop","recordingId":"r"}}}
+```
+
+Use the actual handles and recordingId. Defaults are 60 seconds and up to 30 fps. Actual frame rate depends on load and changes in the page. Static scenes can have very few frames. Set 1–300 seconds in milliseconds and 1–30 fps. Actions may continue during recording. Stop before finishing the workspace or allow automatic stop. On `completed`, check `frames` and `durationMs`, then use `files` → `readOutput` with the returned `outputId`. MP4s are task outputs (128 MiB maximum, 24-hour retention). Form controls, private regions and frames are hidden during capture. Takeover, navigation, loss of authority or failed masking discards the unfinished clip. On lost replies check task outputs before restarting.

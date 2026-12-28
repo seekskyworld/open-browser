@@ -9,6 +9,13 @@ import { pathToFileURL } from 'node:url';
 
 const [oldApp,newApp] = process.argv.slice(2);
 assert.ok(oldApp && newApp);
+// A changed worker with an unchanged build can leave Chromium running its cached worker.
+const [before,after]=await Promise.all([oldApp,newApp].map(async dir=>{
+  const file=path.join(dir,'browser-extension','manifest.json');
+  return JSON.parse(await readFile(file,'utf8'));
+}));
+if (before.background?.service_worker!==after.background?.service_worker)
+  assert.notEqual(after.version,before.version,'Increment the internal extension build for a changed service worker');
 const state = await mkdtemp(path.join(tmpdir(),'open-browser-upgrade-'));
 process.env.OPEN_BROWSER_STATE_DIR = state;
 // Neither test package should become the user's default Skill during an upgrade check.

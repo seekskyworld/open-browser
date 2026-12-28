@@ -355,9 +355,9 @@ test('SDK queries and cancellations reach the service while four receipt waits a
   }
 });
 
-test('32 operations use exclusive open, action, event and workspace forms', async () => {
+test('33 operations use exclusive open, action, event and workspace forms', async () => {
   const {checkAgentRequest}=await import('./contract-validation.mjs');
-  assert.equal(operations.length,32);
+  assert.equal(operations.length,33);
   for (const method of ['openPage','listWorkspaces','runWorkflow','observeAndAct','eventCursor','diagnoseOperation']) {
     assert.throws(()=>toolRequest(method),{code:'UNKNOWN_METHOD'});
     assert.throws(()=>checkAgentRequest(method,{}),{code:'unknown_method'});

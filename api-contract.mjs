@@ -131,7 +131,14 @@ const workspaceTool = group('workspace', t("Find, create, resume, hand off or fi
   closeWorkspace: ['Close the workspace and its managed pages.', workspace],
 });
 
-const pageTool = group('page', t("Capture a page, inspect a canvas or answer a dialog."), {
+const pageTool = group('page', t("Capture or record a page, inspect a canvas or answer a dialog."), {
+  recordVisual: ['Record a visually masked MP4 with target tab audio by default. Set audio=false at start for silent video. Audio is not redacted. Start with action=start, then use status or stop with the returned recordingId. Defaults to 30 fps and automatic stop after 60 seconds. Read the completed outputId via files.', {
+    ...page,action:{enum:['start','status','stop']},recordingId:id,audio:{type:'boolean'},
+    durationMs:{type:'integer',minimum:1000,maximum:300000},fps:{type:'integer',minimum:1,maximum:30},
+  }, [...Object.keys(page),'action'], {
+    if:{properties:{action:{const:'start'}}},then:forbid(['recordingId']),
+    else:{...forbid(['durationMs','fps','audio']),required:['recordingId']},
+  }],
   captureVisual: ['Capture a masked viewport with task read access, without separate approval. Coordinates use viewport CSS pixels. For an animated game set liveCanvas to bind input to its sole canvas across repaints.',{...page,region,ref:id,liveCanvas:{type:'boolean'}},Object.keys(page)],
   canvasSnapshot: ['Read visible React Flow nodes and edges, chat turns and download labels. Sites may expose __openBrowserCanvasSnapshot for bounded native Canvas semantics. Compare snapshotVersion after an action. Unsupported markup is reported explicitly with a visual fallback.',page],
   respondDialog:['Respond once to a pending JavaScript dialog in the controlled page.',{...page,dialogId:id,controlGeneration:id,accept:{type:'boolean'},text:{type:'string',maxLength:2048}},[...Object.keys(page),'dialogId','controlGeneration','accept']],

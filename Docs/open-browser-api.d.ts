@@ -25,7 +25,7 @@ export interface WorkspaceInfo {
 
 export interface WorkspaceOperation {
   pageId?: string;
-  kind: 'open' | 'observe' | 'act' | 'captureVisual' | 'adoptCurrentTab' | 'canvasSnapshot';
+  kind: 'open' | 'observe' | 'act' | 'captureVisual' | 'recordVisual' | 'adoptCurrentTab' | 'canvasSnapshot';
   state: OperationReceipt['state'];
   completedSteps: number;
   totalSteps: number;
@@ -265,6 +265,10 @@ interface WorkspaceOperations {
 }
 
 interface PageOperations {
+  recordVisual: [PageHandle & ({action:'start';durationMs?:number;fps?:number;audio?:boolean} |
+    {action:'status'|'stop';recordingId:string}), PageHandle & {recordingId:string; fps:number; audio:boolean;
+    state:'recording'|'stopping'|'completed'|'failed'; durationMs?:number; outputId?:string;
+    mimeType?:'video/mp4'; bytes?:number; frames?:number; error?:string}];
   captureVisual: [PageHandle & {region?:VisualRect;ref?:string;liveCanvas?:boolean}, VisualFrame];
   canvasSnapshot: [PageHandle, PageHandle & {documentId:string; controlGeneration:string; snapshotVersion:string;
     adapter:'react-flow'|'chat'|'open-browser-canvas-bridge'|'unsupported'; semanticStatus:'available'|'unsupported';

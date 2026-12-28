@@ -250,7 +250,7 @@ async function sync() {
       call('listDownloads',{workspaceId:selected}),
       call('listUploads',{workspaceId:selected}),
     ]) : [{}, [], []];
-    const capture = captureReply.lastCapture;
+    const {lastCapture:capture,recording} = captureReply;
     if (serial === revision) {
       render(w);
       el('upload-list').replaceChildren(...uploads.map(file=>{
@@ -261,8 +261,12 @@ async function sync() {
       }));
       renderDownloads(downloads);
       const status=el('visual-status');
-      status.hidden=!capture;
-      if (capture) {
+      status.hidden=!capture && !recording;
+      if (recording) {
+        status.textContent = recording.audio
+          ? t("Recording tab with audio · {0} · {1}", recording.principalId, recording.origin)
+          : t("Recording tab · {0} · {1}", recording.principalId, recording.origin);
+      } else if (capture) {
         const { x, y, width, height } = capture.clip;
         status.textContent = t("Last capture · {0} · {1} · {2}", capture.principalId, capture.origin, `(${x}, ${y}) ${width} × ${height}`);
       }

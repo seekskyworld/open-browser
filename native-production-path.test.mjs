@@ -21,6 +21,7 @@ const productionModules = [
   'native-cdp-driver.mjs',
   'native-page-facade.mjs',
   'page-observation.mjs',
+  'page-recording.mjs',
   'tab-adoption.mjs',
   'tab-recovery.mjs',
   'visual-page.mjs',

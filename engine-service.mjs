@@ -7,6 +7,7 @@ import {workflowRequest,workflowOrigin,performWorkflow} from './site-workflow.mj
 import { agentMethods, capabilityProfiles, limits } from './api-contract.mjs';
 import {UploadGrants} from './uploads.mjs';
 import {discardDialog, respondDialog} from './page-dialogs.mjs';
+import { recordVisual } from './page-recording.mjs';
 import { VisualPages, visualActions, validateVisualAction } from './visual-page.mjs';
 import { createNativeCdpAdapter, installNativeNetworkPolicy } from './native-cdp-adapter.mjs';
 import { profileId as serviceProfileId } from './paths.mjs';
@@ -391,7 +392,11 @@ export class BrowserService {
       case 'keepDownload':
         if (this.actors.getStore() !== 'desktop') fail('forbidden');
         return ws.downloads.keep(params.downloadId);
-      case 'visualStatus': return {lastCapture:ws.lastVisualCapture || null};
+      case 'visualStatus': {
+        const active=ws.pages.get(params.pageId)?.recording;
+        return {lastCapture:ws.lastVisualCapture || null,
+          ...(active?.stop && {recording:{principalId:active.actor,origin:active.origin,audio:active.info.audio}})};
+      }
       case 'grantOrigin': {
         if (ws.singleTab) fail('single_tab_scope');
         if (params.controlGeneration !== workspaceControl(ws).generation || !['agent', 'human'].includes(workspaceControl(ws).mode)) fail('stale_control');
@@ -407,6 +412,9 @@ export class BrowserService {
         return { origin, scope: params.scope, granted: true };
       }
       case 'setPixelPermission': return this.visual.permission(ws,params);
+      case 'recordVisual': return this.enqueue(ws, () =>
+        recordVisual(this,ws,this.tab(ws,params.pageId),this.actors.getStore(),params),
+        {kind:'recordVisual',pageId:params.pageId});
       case 'captureVisual': return this.enqueue(ws, async () => {
         const frame=await this.visual.capture(ws,this.tab(ws,params.pageId),this.actors.getStore(),params,'agent');
         this.store.event(ws.owner,ws.id,'visual_capture','completed',null,null,frame);
@@ -716,6 +724,7 @@ export class BrowserService {
       tab.verification = challenge;
       if (challenge) {
         ws.securityChallenge = challenge;
+        for (const page of ws.pages.values()) page.recording?.cancel?.('human_verification_required');
         this.store.event(ws.owner, ws.id, 'security', 'human_verification_required', null, null, {pageId:tab.id});
       } else if (previous && ws.securityChallenge === previous) {
         ws.securityChallenge = [...ws.pages.values()].find(t => t.verification)?.verification ?? null;
@@ -754,6 +763,7 @@ export class BrowserService {
       tab.documentInfo = pdfUrl(url) ? {kind:'pdf', status:'loading', origin:URL.parse(url)?.origin} :
         (pdfViewerUrl(url) && tab.documentInfo?.kind === 'pdf' ? tab.documentInfo : undefined);
       checkVerification(url);
+      tab.recording?.cancel?.();
       tab.documentId = randomUUID();
       tab.keyReleaseUnknown=false;
       void this.visual.release(tab).catch(()=>{});
@@ -813,6 +823,7 @@ export class BrowserService {
       // be in flight while a target is closing. Its completion must not leave
       // a listener attached to the adapter connection after unregister.
       tab.consoleClosing = true;
+      tab.recording?.cancel?.();
       void this.visual.release(tab).catch(()=>{});
       // A native Target.targetDestroyed event may be delivered after the
       // service has begun shutdown. ReceiptStore is closed only after the

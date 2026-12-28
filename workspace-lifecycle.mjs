@@ -22,6 +22,11 @@ export function previewFinish(service, ws, keepPageIds) {
 }
 
 function stopOperations(ws, controlTransferred = false, target) {
+  const recordings=[];
+  for (const tab of target ? [target] : ws.pages.values()) {
+    tab.recording?.cancel?.();
+    if (tab.recording?.closing) recordings.push(tab.recording.closing);
+  }
   if (!controlTransferred) ws.uploads?.clear();
   if (target) target.controlState.control.abort();
   else {
@@ -37,6 +42,7 @@ function stopOperations(ws, controlTransferred = false, target) {
     job.cancel = true;
     job.controller?.abort();
   }
+  return recordings;
 }
 
 export async function finish(service, ws, {operationId, keepPageIds, controlGeneration, previewId}, trusted = false) {
@@ -63,9 +69,9 @@ export async function finish(service, ws, {operationId, keepPageIds, controlGene
   service.notify(ws);
   for (const tab of ws.pages.values()) discardDialog(tab);
   ws.generation = randomUUID();
-  stopOperations(ws);
+  const recordings=stopOperations(ws);
   pending.promise = (async () => {
-    await Promise.allSettled([ws.tail, ws.inputTail,...ws.popupTasks]);
+    await Promise.allSettled([ws.tail, ws.inputTail,...ws.popupTasks,...recordings]);
     await Promise.allSettled([...ws.pages.values()].map(tab=>service.visual?.release?.(tab)));
     try {
       await ws.downloads.close();
@@ -153,11 +159,12 @@ export async function handOff(service, ws, pageId, focus = true, expectedGenerat
   if (target) ws.credentialRequests.delete(target.id);
   else ws.credentialRequests.clear();
   state.generation = randomUUID();
-  stopOperations(ws, true, target);
+  const recordings=stopOperations(ws, true, target);
   service.notify(ws);
   state.handoff = (async () => {
     await Promise.allSettled(target ? [target.opening, ws.lanes.get(target.id), ...(target.popupTasks ?? [])] :
       [ws.tail, ...ws.popupTasks]);
+    await Promise.allSettled(recordings);
     await Promise.all(pages().map(tab=>service.visual?.release?.(tab)));
     for (const candidate of pages()) clearRefs(candidate);
     try {
@@ -266,9 +273,10 @@ export async function close(service, ws, reason = 'explicit_close') {
   for (const tab of ws.pages.values()) discardDialog(tab);
   ws.mode = 'closed';
   service.store.event(ws.owner, ws.id, 'control', ws.mode);
-  stopOperations(ws);
+  const recordings=stopOperations(ws);
   service.notify(ws);
   ws.credentials.clear();
+  await Promise.allSettled(recordings);
   await ws.downloads?.close();
   if (service.sharedContext) {
     await Promise.allSettled([ws.tail, ws.inputTail,...ws.popupTasks]);

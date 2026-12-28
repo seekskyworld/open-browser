@@ -30,6 +30,15 @@ export class OutputStore {
 
   async publishFile(workspaceId, source, name, mimeType = 'application/octet-stream') {
     const bytes = (await stat(source)).size;
+    return this.#publish(workspaceId,name,mimeType,bytes,file=>copyFile(source,file));
+  }
+
+  publishRecording(workspaceId, data, check) {
+    return this.#publish(workspaceId,'recording.mp4','video/mp4',data.length,
+      file=>writeFile(file,data,{mode:0o600,flag:'wx'}),check);
+  }
+
+  async #publish(workspaceId,name,mimeType,bytes,write,check) {
     if (!Number.isSafeInteger(bytes) || bytes > maxOutputBytes) fail('output_too_large');
     const outputId = randomUUID();
     const directory = this.directory(workspaceId, outputId);
@@ -37,15 +46,17 @@ export class OutputStore {
     try {
       const filename = safePart(name);
       const dataPath = path.join(directory, 'part-0');
-      await copyFile(source, dataPath);
+      await write(dataPath);
       await chmod(dataPath, 0o600);
       const manifest = { id: outputId, expiresAt: Date.now() + retentionMs,
         parts: [{ name: filename, mimeType, bytes }] };
       const manifestPath = path.join(directory, 'manifest.json');
       const temporaryManifest = manifestPath + '.' + randomUUID() + '.tmp';
       await writeFile(temporaryManifest, JSON.stringify(manifest) + '\n', { mode: 0o600 });
-      await rename(temporaryManifest, manifestPath);
       await chmod(directory, 0o700);
+      check?.();
+      await rename(temporaryManifest, manifestPath);
+      check?.();
       return manifest;
     } catch (error) {
       await rm(directory, { recursive: true, force: true });

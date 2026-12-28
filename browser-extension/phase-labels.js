@@ -15,7 +15,7 @@ export const modes = messageLabels({ agent: "Agent in control", human: "Human in
 
 export const kinds = messageLabels({
   open: "Open page", observe: "Observe page", act: "Page action", canvasSnapshot: "Canvas snapshot",
-  captureVisual: "Screenshot", page_bound: "Tab assigned",
+  captureVisual: "Screenshot", recordVisual: "Record tab", page_bound: "Tab assigned",
   visual_capture: "Screenshot", dispatch: "Dispatch", operation: "Operation", control: "Control",
   action: "Action", dialog: "Dialog", security: "Site verification", download: "Download",
   popup: "Popup", workspace_end: "Workspace ended",

@@ -14,8 +14,10 @@ description: 通过本机 MCP 或 CLI 操作 Chromium，打开网页、接收授
 3. **操作**。向 act 传 workspaceId、pageId、documentId、controlGeneration、唯一 operationId、actions、waitMs:3000 和 observeAfter:"delta"。查详细用法时只传 `{"describe":"wait"}`，主题也可选 "spatial"、"workflow" 或 "all"。
 4. **核实结果**。排队中、执行中或响应丢失时先用 activity 的 getOperation 查回执。用 files 的 listDownloads 核对 kept 和 outputId。完成后用 workspace 的 finishWorkspace。
 
+用 page 的 captureVisual 截图，或用 recordVisual 录制标签页及其声音。音频不脱敏，静音录制时在 start 传入 `audio: false`。结束任务前停止录制，通过 files 的 readOutput 读取 MP4。
+
 密码用 credentialRef。本人验证时 handOff 一次，人工接管后等待交回。
 
 [示例、标签、按键和文件](references/operations.md) · [恢复](references/recovery.md)
 
-<!-- source-sha256: eebda692f86bb30828b72e0c4b31e69974706762707bf38aa78e218d7fe2f5d2 -->
+<!-- source-sha256: 808f11975505c2a666af433643724b8339cb4136f925844eb32befb24ccf12fe -->
