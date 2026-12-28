@@ -26,10 +26,11 @@ open-browser 是一个本机运行的开源 Agent 浏览器，自带 Chromium。
 
 桌面控件、扩展、CLI、Skill 指南和 MCP 工具说明均支持简体中文和英文。在新标签页 Agent 控制台或本地网页控制台的「语言」中可选「跟随系统」「简体中文」或「English」。跟随系统时，其他语言回退到英文。切换后已打开的控件立即更新，选择保存在当前配置中，新启动的 CLI 和 MCP 也会读取。要为单次启动指定语言，可设置 `OPEN_BROWSER_LOCALE=zh-CN` 或 `OPEN_BROWSER_LOCALE=en`。例如，运行 `OPEN_BROWSER_LOCALE=en node cli.mjs skill` 可阅读英文指南。
 
-在仓库根目录使用 Node.js 22.23.5 或更新版本安装依赖和项目专用的 Chromium。首次安装需要联网。
+源码开发需要 Node.js 22.23.5 或更新版本。先按[构建说明](Docs/跨平台试用与发行.md)准备指定版本的 Chromium 源码、原生工具链和 depot_tools。在仓库根目录执行以下命令。已安装发行包的用户无需编译。
 
 ```sh
 npm ci
+export CHROMIUM_SRC=/path/to/chromium/src
 npm run browser:install
 ```
 
@@ -83,7 +84,7 @@ Agent 使用 [open-browser Skill](skills/open-browser/SKILL.md) 时，通过 `sk
 printf '%s\n' '{"url":"https://example.org","name":"网页检查"}' | node cli.mjs open
 ```
 
-接口版本 3 统一为 7 个入口、32 项操作。SDK、CLI、MCP 和本地服务需一起升级。`open` 传 `name` 新建任务，传 `workspaceId` 在已有任务开页。`workspace` 的 `getWorkspace` 不传 ID 时列出工作区，传 ID 时查详情。`act` 接受已观察的动作、`observeBefore:true` 先观察再执行，或带来源限制的 `workflow`。重试沿用原 `operationId`。`activity` 的 `getOperation` 在失败时附带诊断，`listEvents` 加 `cursorOnly:true` 可单独读取游标。
+接口版本 3 统一为 7 个入口、33 项操作。SDK、CLI、MCP 和本地服务需一起升级。`open` 传 `name` 新建任务，传 `workspaceId` 在已有任务开页。`workspace` 的 `getWorkspace` 不传 ID 时列出工作区，传 ID 时查详情。`act` 接受已观察的动作、`observeBefore:true` 先观察再执行，或带来源限制的 `workflow`。重试沿用原 `operationId`。`activity` 的 `getOperation` 在失败时附带诊断，`listEvents` 加 `cursorOnly:true` 可单独读取游标。
 
 已有观察结果时，向 `act` 传页面句柄、`documentId`、`controlGeneration`、唯一 `operationId`、`actions` 和 `waitMs:3000`。直接读取回执，仍在排队或执行时再用 `activity` 的 `getOperation` 查询。向 `act` 单独传 `{"describe":"wait"}` 或 `{"describe":"spatial"}` 查看单个动作参数，传 `{"describe":"workflow"}` 查看工作流请求，传 `{"describe":"all"}` 查看全部执行格式。[查看示例](skills/open-browser/references/operations.md)。
 
@@ -107,6 +108,8 @@ JS
 ```
 
 目标明确时可按 `name` 或 `locator` 直接查找。探索时用 `api.observe({...page, brief:true})` 获取优先控件、提示和命名区域。传入 `area` 可展开该区域。Agent 可直接选控件、用 `nextCursor` 翻页，或按 `overview.expand` 展开细节。遇到弹窗，可传 `expand:["geometry","background"]` 查看控件位置和只读背景。截图按需获取。
+
+用 `page` 的 `captureVisual` 获取脱敏截图，或用 [recordVisual](skills/open-browser/references/operations.md#标签页录制) 录制单个受控标签页的 MP4，默认包含该页声音。启动时传入 `audio: false` 可静音录制。画面脱敏不处理音频。macOS 默认保留 Chromium 原生刷新和后台节流，录制期间临时阻止系统空闲睡眠。采集需要刷新时，定制内核临时切换合成器时钟，最后一次采集结束后恢复。仅排查兼容性时可设置 `OPEN_BROWSER_BACKGROUND_CAPTURE=1` 并彻底退出重启，切换到兼容模式。该模式为整个浏览器选择限速计时器，并关闭浏览器界面预渲染，可能影响采集以外的功耗。取消该变量并重启可恢复默认设置。系统实际睡眠时任务暂停。
 
 七个入口都接受相同格式的 JSON 对象。直接调用 `open`、`observe`、`act`。其余操作通过 `workspace`、`page`、`files` 或 `activity` 调用。向 `files` 传 `{"method":"listDownloads","params":{"workspaceId":"…"}}` 查询下载，传 `{"method":"listDownloads","describe":true}` 只查参数。CLI 会话示例为 `{"id":1,"method":"workspace","params":{"method":"getWorkspace"}}`。
 

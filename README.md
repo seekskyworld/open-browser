@@ -26,10 +26,11 @@ open-browser is an open-source desktop browser for agents. It runs locally and s
 
 The desktop controls, extension, CLI, Skill guide and MCP tool descriptions support English and Simplified Chinese. Choose **Language** in the new-tab Agent Console or the local web console. **Follow system** uses the system language and falls back to English. Choosing **English** or **简体中文** switches the open controls immediately and saves the choice for this profile, including future CLI and MCP sessions. Setting `OPEN_BROWSER_LOCALE=en` or `OPEN_BROWSER_LOCALE=zh-CN` at launch overrides the preference for that process. For example, run `OPEN_BROWSER_LOCALE=zh-CN node cli.mjs skill` to read the Chinese guide.
 
-From the repository root, install the dependencies and dedicated Chromium with Node.js 22.23.5 or later. The first engine installation requires internet access.
+For source development, install Node.js 22.23.5 or later and prepare the pinned Chromium checkout, native toolchain and depot_tools as described in the [build guide](Docs/desktop-packages.md). Run these commands in the repository root. Desktop packages already include the patched engine.
 
 ```sh
 npm ci
+export CHROMIUM_SRC=/path/to/chromium/src
 npm run browser:install
 ```
 
@@ -79,7 +80,7 @@ For one explicit URL, an agent can use one `open` call to create a workspace and
 printf '%s\n' '{"url":"https://example.org","name":"Page check"}' | node cli.mjs open
 ```
 
-Contract v3 has seven tools and 32 operations. Upgrade the SDK, CLI, MCP and service together. Pass `name` to `open` for a new task or `workspaceId` to add a page. Use `workspace` with `getWorkspace` to list tasks or pass an ID for details. Use `act` with observed actions, `observeBefore:true` for a fresh observation, or an origin-bound `workflow`. Reuse the same `operationId` on retries. Under `activity`, `getOperation` includes diagnostics on failure and `listEvents` accepts `cursorOnly:true` for the current cursor.
+Contract v3 has seven tools and 33 operations. Upgrade the SDK, CLI, MCP and service together. Pass `name` to `open` for a new task or `workspaceId` to add a page. Use `workspace` with `getWorkspace` to list tasks or pass an ID for details. Use `act` with observed actions, `observeBefore:true` for a fresh observation, or an origin-bound `workflow`. Reuse the same `operationId` on retries. Under `activity`, `getOperation` includes diagnostics on failure and `listEvents` accepts `cursorOnly:true` for the current cursor.
 
 With a current observation, send the page handle, `documentId`, `controlGeneration`, a unique `operationId`, `actions` and `waitMs:3000` to `act`. Read the receipt immediately. If still queued or running, use `activity` with `getOperation`. Send only `{"describe":"wait"}` or `{"describe":"spatial"}` to `act` for a single action schema, `{"describe":"workflow"}` for the workflow request or `{"describe":"all"}` for every execution form. [See examples](skills/open-browser/references/operations.en.md).
 
@@ -103,6 +104,8 @@ JS
 ```
 
 For known targets use `name` or `locator` directly. To explore, use `api.observe({...page, brief:true})` for ranked controls, alerts and named areas. Pass an area name as `area` to inspect it. Select a control, follow `nextCursor`, or choose details from `overview.expand`. For a dialog, `expand:["geometry","background"]` adds control positions and read-only context. Screenshots are optional.
+
+For a masked screenshot use `page` with `captureVisual`. [recordVisual](skills/open-browser/references/operations.en.md#tab-recording) saves an MP4 with audio from the controlled tab. Set `audio: false` at start for silent video. Visual masking does not redact audio. By default macOS keeps Chromium’s native refresh and background throttling. Recording temporarily prevents idle system sleep. The patched engine temporarily switches the compositor clock during wakeful capture and restores it after the last capture. For compatibility diagnostics only, set `OPEN_BROWSER_BACKGROUND_CAPTURE=1` before a full restart. This opt-in mode selects a bounded timer across the browser and turns off speculative pre-rendering of browser UI. It may affect power use outside capture. Unset it and restart to restore defaults. The system must remain awake.
 
 All clients use the same seven tools. Call `open`, `observe` and `act` directly. For `workspace`, `page`, `files` and `activity`, specify the operation in `method`. Send `{"method":"listDownloads","params":{"workspaceId":"…"}}` to `files` to list downloads or `{"method":"listDownloads","describe":true}` to inspect its schema. A CLI session accepts `{"id":1,"method":"workspace","params":{"method":"getWorkspace"}}`.
 
