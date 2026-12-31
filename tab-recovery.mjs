@@ -1,3 +1,4 @@
+import { canNavigate } from './network-policy.mjs';
 import { pageControl } from './page-control.mjs';
 import {createHash} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -68,6 +69,7 @@ async function activatePage(engine, page, timeoutMs = 1500) {
 export class TabRecovery {
   constructor(registry, managed = false) {
     this.managed = managed;
+    this.saveAdoptedOrigin = registry.db.prepare('UPDATE tasks SET adoptedNavigationOrigin=? WHERE id=?');
     if (managed) {
       this.registry = registry;
       // Older builds must never interpret a human checkpoint as an agent grant.
@@ -104,7 +106,7 @@ export class TabRecovery {
       const origin = URL.parse(tab.page.url())?.origin;
       const id = tab.id;
       if (tab.page.isClosed()) continue;
-      if (!tab.createdByAgent || !ws.origins.has(origin)) {
+      if (!tab.createdByAgent || !canNavigate(ws, origin)) {
         if (records.delete(id)) this.dropManaged.run(ws.id,id);
         continue;
       }
@@ -112,7 +114,7 @@ export class TabRecovery {
       const mode = pageControl(ws,tab).mode === 'agent' && !ws.securityChallenge && !ws.guardLost &&
         !tab.dialog && !tab.needsSubmissionReview && !ws.credentialRequests.has(id) &&
         ![...ws.jobs].some(j=>j.kind==='act' && j.pageId===id) ? 'agent' : 'human';
-      const policy = JSON.stringify({origins:[...ws.origins],resources:[...ws.resourceOrigins],downloads:[...ws.downloadOrigins]});
+      const policy = JSON.stringify({freeNavigation:ws.freeNavigation,origins:[...ws.origins],resources:[...ws.resourceOrigins],downloads:[...ws.downloadOrigins]});
       const prior = records.get(id);
       if (prior?.doc === tab.documentId && prior.mode === mode && prior.policy === policy) {
         if (prior.pending) pending.push(prior.pending);
@@ -154,7 +156,7 @@ export class TabRecovery {
       this.registry.owner(ws.id) === 'local' && !this.registry.hasDelegates(ws.id);
     const eligible = (mode === 'agent' || human) && !ws.finishing && !ws.securityChallenge && !ws.guardLost &&
       tab && !tab.dialog && !tab.needsSubmissionReview && !tab.page.isClosed() &&
-      ws.origins.has(URL.parse(tab.page.url())?.origin) && ![...ws.jobs].some(job => job.kind === 'act');
+      canNavigate(ws, URL.parse(tab.page.url())?.origin) && ![...ws.jobs].some(job => job.kind === 'act');
     if (state.saved && (!eligible || state.saved !== mode || state.documentId !== tab.documentId)) {
       if (state.saved === 'human') {
         if ((!tab || tab.page.isClosed()) && !ws.finishing && ws.mode !== 'closed') {
@@ -180,7 +182,7 @@ export class TabRecovery {
         if (state.documentId !== documentId) return;
         state.pending = null;
         if (!this.closed && identity && tab.documentId === documentId && ws.pages.get(tab.id) === tab &&
-            identity.origin === URL.parse(tab.page.url())?.origin && ws.origins.has(identity.origin)) {
+            identity.origin === URL.parse(tab.page.url())?.origin && canNavigate(ws, identity.origin)) {
           state.identity = identity;
           this.refresh(ws);
         }
@@ -190,6 +192,9 @@ export class TabRecovery {
     if (!state.saved) {
       // Existing databases require an integer expiry. Preserve old deadlines,
       // but keep new authorizations until release, closure or invalidation.
+      // Preserve the original grant across redirects. A new site must not
+      // acquire download or credential access just because the app restarted.
+      this.saveAdoptedOrigin.run(ws.freeNavigation ? ws.origins.values().next().value : null,ws.id);
       if (human) this.saveHuman.run(ws.id,tab.id,state.identity.origin,state.identity.entry);
       else this.save.run(ws.id,tab.id,state.identity.origin,state.identity.entry,Number.MAX_SAFE_INTEGER);
       state.saved = mode;
@@ -198,7 +203,7 @@ export class TabRecovery {
 }
 
 export async function restoreApprovedTabs(engine, registry, humanGroupTargets) {
-  const rows = registry.db.prepare(`SELECT r.*, t.name, t.owner, t.agentName FROM resumable_tabs r
+  const rows = registry.db.prepare(`SELECT r.*, t.name, t.owner, t.agentName, t.adoptedNavigationOrigin FROM resumable_tabs r
     JOIN tasks t ON r.task=t.id WHERE r.expires>? AND (t.owner='local' OR t.owner IN (SELECT id FROM clients))`).all(Date.now());
   registry.db.prepare(`DELETE FROM resumable_tabs WHERE expires<=? OR task IN
     (SELECT id FROM tasks WHERE owner!='local' AND owner NOT IN (SELECT id FROM clients))`).run(Date.now());
@@ -207,7 +212,7 @@ export async function restoreApprovedTabs(engine, registry, humanGroupTargets) {
     const managed = registry.db.prepare(`SELECT r.*,t.name,t.owner,t.agentName FROM managed_resume r
       JOIN tasks t ON r.task=t.id WHERE t.owner='local'`).all();
     rows.push(...managed);
-    rows.push(...registry.db.prepare(`SELECT r.*,t.name,t.owner,t.agentName,1 AS humanOnly
+    rows.push(...registry.db.prepare(`SELECT r.*,t.name,t.owner,t.agentName,t.adoptedNavigationOrigin,1 AS humanOnly
       FROM human_resume r JOIN tasks t ON r.task=t.id WHERE t.owner='local'`).all());
   }
   if (!rows.length) return;
@@ -352,14 +357,16 @@ export async function restoreApprovedTabs(engine, registry, humanGroupTargets) {
       const match = matches[0];
       try {
         const policy = JSON.parse(row.policy);
-        if (!policy.origins.includes(row.origin) || (await identify(match.page))?.entry !== row.entry) continue;
+        if ((!policy.origins.includes(row.origin) && policy.freeNavigation !== true) || (await identify(match.page))?.entry !== row.entry) continue;
         if (!engine.workspaces.has(row.task)) {
           await engine.create({name:row.name,agentName:row.agentName,networkMode:'browser',
             allowedOrigins:policy.origins,resourceOrigins:policy.resources},'local',row.task);
-          engine.workspaces.get(row.task).downloadOrigins = new Set(policy.downloads);
+          const restored = engine.workspaces.get(row.task);
+          restored.freeNavigation = policy.freeNavigation === true;
+          restored.downloadOrigins = new Set(policy.downloads);
         }
         const ws = engine.workspaces.get(row.task);
-        if (ws.singleTab || ws.owner!=='local' || !ws.origins.has(row.origin)) continue;
+        if (ws.singleTab || ws.owner!=='local' || !canNavigate(ws, row.origin)) continue;
         claimed.add(match.page);
         await engine.open(ws,row.origin,undefined,undefined,row.mode!=='agent',{...match,pageId:row.page});
       } catch { /* A changed or missing document stays an ordinary browser tab. */ }
@@ -383,6 +390,8 @@ export async function restoreApprovedTabs(engine, registry, humanGroupTargets) {
     try {
       await engine.create({name:row.name,agentName:row.agentName},row.owner,row.task);
       ws = engine.workspaces.get(row.task);
+      ws.freeNavigation = row.owner === 'local' && !!row.adoptedNavigationOrigin && !groupFallback;
+      if (ws.freeNavigation) ws.origins = new Set([row.adoptedNavigationOrigin]);
       if (row.humanOnly || groupFallback) {
         const current = await identify(match.page, {timeoutMs:wakeIdentifyTimeoutMs});
         if (current?.entry !== match.entry || current.origin !== row.origin || current.targetId !== match.targetId) throw Error('navigation_changed');

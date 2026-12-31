@@ -1,3 +1,10 @@
+// Only the active document gains access. Following a link must not add
+// a permanent grant for embedded frames, credentials, uploads or downloads.
+export function canNavigate(ws, origin) {
+  return ws.origins.has(origin) || (ws.freeNavigation === true &&
+    /^https?:\/\//.test(origin) && URL.parse(origin)?.origin === origin);
+}
+
 const passiveResources = new Set(['stylesheet', 'image', 'font', 'media']);
 const blocked = new WeakMap();
 

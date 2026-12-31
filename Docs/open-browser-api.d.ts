@@ -64,7 +64,7 @@ export interface CreateWorkspaceOptions {
   name: string;
   /** Creator display name (up to 80 Unicode code points). Each subagent should supply its own. */
   agentName?: string;
-  /** With no explicit allowlist, the first page fixes the allowed origin. */
+  /** Local tasks without origin lists allow HTTP(S) navigation across sites. Supply allowedOrigins to restrict it. */
   allowedOrigins?: readonly string[];
   resourceOrigins?: readonly string[];
 }

@@ -20,7 +20,7 @@ test('source session reuses tabs and restores local groups with independent cont
   const start=()=>startApplication({headless:true,mode:'chromium'});
   app=await start();
   const api=new OpenBrowserClient();
-  const one=await api.open({name:'First',url:origin+'/one'});
+  const one=await api.open({name:'First',url:origin+'/one',allowedOrigins:[origin]});
   const {workspaceId}=one;
   const {documentId,controlGeneration}=await api.observe(one);
   const reuse={...one,documentId,controlGeneration,url:origin+'/changed'};

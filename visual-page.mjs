@@ -1,3 +1,4 @@
+import { canNavigate } from './network-policy.mjs';
 import { pageControl } from './page-control.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { PNG } from 'pngjs';
@@ -390,7 +391,7 @@ export class VisualPages {
   permission(ws, {principalId,origin,allow}) {
     const u=URL.parse(origin);
     if(typeof principalId!=='string'||!principalId||principalId.length>160||typeof allow!=='boolean'||
-      !u||!['http:','https:'].includes(u.protocol)||u.origin!==origin||!ws.origins.has(origin)) fail('invalid_pixel_permission');
+      !u||!['http:','https:'].includes(u.protocol)||u.origin!==origin||!canNavigate(ws, origin)) fail('invalid_pixel_permission');
     this.revokeHolds(ws,principalId,origin);
     this.grantsFor(ws).set(JSON.stringify([principalId,origin]),allow ? {id:randomUUID(),explicit:true} : null);
     return {principalId,origin,allow};
@@ -401,7 +402,7 @@ export class VisualPages {
     if(pageControl(ws, tab).mode!==mode || ws.finishing) fail('stale_control');
     if(ws.pages.get(tab.id)!==tab || tab.page.isClosed()) fail('page_not_found');
     const url=URL.parse(tab.page.url());
-    if(!url || !['http:','https:'].includes(url.protocol)||url.username||url.password||!ws.origins.has(url.origin)) fail('origin_denied');
+    if(!url || !['http:','https:'].includes(url.protocol)||url.username||url.password||!canNavigate(ws, url.origin)) fail('origin_denied');
     if(typeof actor!=='string' || !actor) fail('forbidden');
     // Task access covers agent screenshots. Keep an epoch per caller and origin
     // so revocation invalidates in-flight captures, frames and held keys.

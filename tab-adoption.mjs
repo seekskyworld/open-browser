@@ -144,9 +144,10 @@ export async function adoptTab(service, ws, params, selected) {
 
 
 async function bindSingleTab(service, ws, offer) {
+  if (!ws.freeNavigation && ws.origins.size && !ws.origins.has(offer.origin)) fail('origin_denied');
   ws.singleTab = true;
   ws.networkMode = 'browser';
-  ws.origins = new Set([offer.origin]);
+  if (!ws.freeNavigation || !ws.origins.size) ws.origins = new Set([offer.origin]);
   ws.resourceOrigins.clear();
   ws.downloadOrigins.clear();
   const tab = service.register(ws, offer.page, offer.restoredPageId);

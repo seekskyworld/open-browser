@@ -25,7 +25,7 @@ export const recoveryHints = Object.freeze({
   target_ambiguous: t("Narrow the target with the observe locator or within."),
   target_missing: t("Observe again and verify the page state or target name."),
   navigation_failed: t("Observe the current page and its URL before retrying navigation."),
-  origin_denied: t("Check blockedOrigins. Once in control, grant the required origin with grantOrigin."),
+  origin_denied: t("Check blockedOrigins and the task scope. Use grantOrigin only for a recorded block in a multi-tab workspace."),
   profile_mismatch: t("Switch to the Open Browser profile that owns the tab."),
   adoption_expired: t("Ask the user to authorize the original tab again, then redeem the authorization with the selected workspaceId."),
   adoption_page_changed: t("Ask the user to check the tab and site, then authorize the page again."),

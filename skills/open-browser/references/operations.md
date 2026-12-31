@@ -25,7 +25,7 @@
 桌面版默认用 `fallback` 在受管页捕获输入。`getWorkspace` 返回的 `security.inputGuard` 表示输入保护方式。`native` 需要带输入保护补丁的 Chromium。两种模式都使用自研原生 CDP 驱动。
 
 
-单页授权绑定当前任务和站点。任务结束时原页自动保留。用 `previewFinish` 核对 `keptPageIds` 和 `closedPageIds`，将返回的 `previewId` 及原选择传入 `finishWorkspace`。遇到 `finish_preview_changed` 时重新预览。
+新建本机任务未指定来源清单时，默认允许 HTTP(S) 跨站跳转和重定向。需要限制站点时设置 `allowedOrigins`。单标签任务只能操作所选标签，调用 `open` 时带上最新的页面和文档句柄复用原页。任务结束时原页自动保留。用 `previewFinish` 核对 `keptPageIds` 和 `closedPageIds`，将返回的 `previewId` 及原选择传入 `finishWorkspace`。遇到 `finish_preview_changed` 时重新预览。
 
 出现 `observe.canvas` 时先调用 `canvasSnapshot`。可选的 `surfaces` 列出可见画布的标签和 CSS 坐标范围。没有语义数据且 `fallback.visualStatus` 为 `available` 时，直接用 `captureVisual` 获取新画面。画布范围不能作为控件引用。
 
@@ -96,7 +96,7 @@ PDF 查看器页面会在观察结果中返回 `document`。`status:loading` 表
 
 下载事件为 `origin_denied` 时，在 `getWorkspace.blockedOrigins` 核对实际文件来源。确认后用 `grantOrigin` 授予该来源的 `download` 权限，仅允许接收附件。再次下载前先检查已有文件。单标签授权不支持扩展来源。
 
-当 `observe` 返回 `blockedRequests` 或 `getWorkspace` 返回 `blockedOrigins` 时，先核对来源和资源类型。用户或 Agent 取得当前工作区控制权后，可用 `grantOrigin` 传入最新 `controlGeneration`、完整 `origin` 和 `scope`。`resource` 只放行图片、字体、样式和媒体，`navigation` 才允许文档和脚本等完整站点能力。授权后重新 `observe` 或重新执行原操作。
+当 `observe` 返回 `blockedRequests` 或 `getWorkspace` 返回 `blockedOrigins` 时，先核对来源和资源类型。非单标签工作区可用 `grantOrigin` 传入最新 `controlGeneration`、完整 `origin` 和 `scope`。`resource` 只放行图片、字体、样式和媒体，`navigation` 才允许文档和脚本等完整站点能力。人工接管期间等待交回，再重新 `observe` 并判断是否需要重试。
 
 ### 自定义日期范围
 
@@ -118,4 +118,4 @@ PDF 查看器页面会在观察结果中返回 `document`。`status:loading` 表
 
 请替换为实际的页面句柄和 recordingId。默认录制 60 秒，每秒最多 30 帧。实际帧率随负载和画面变化而浮动，静态画面可能只有少量帧。时长按毫秒传入，范围 1 至 300 秒，帧率支持 1 至 30。录制中可继续操作。结束任务前停止录制，或等待自动停止。状态为 `completed` 时核对 `frames` 和 `durationMs`，再用 `files` 的 `readOutput` 按返回的 `outputId` 读取 MP4。该文件属于任务输出，最大 128 MiB，保留 24 小时。录制期间隐藏表单控件、私有区域和内嵌框架。人工接管、页面导航、权限撤销或遮挡校验失败会丢弃未完成的录制。响应丢失时先核对任务输出。
 
-<!-- source-sha256: e0b81f64659796175c1c4fb277bd6e3d4f36d0350bed02a77913bac618a790cd -->
+<!-- source-sha256: 97b6560509dd81056f9d70fb16126aec54c3a8b1e3c6af40324be122ca0c5621 -->

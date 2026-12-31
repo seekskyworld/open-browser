@@ -24,7 +24,7 @@ In agent mode, the managed page blocks human pointer, touch and keyboard input. 
 
 The desktop default is `fallback`, which captures input on the managed page. Read `getWorkspace.security.inputGuard` to identify the guard. The `native` guard requires a patched Chromium build. Both guard modes use the same native CDP driver.
 
-A single-tab grant covers the selected task and site. The original tab stays open at finish. Call `previewFinish` to inspect `keptPageIds` and `closedPageIds`, then pass the same selection and `previewId` to `finishWorkspace`. If the service reports `finish_preview_changed`, preview the current selection again.
+New local tasks without origin lists can follow HTTP(S) links and redirects across sites. Set `allowedOrigins` to restrict navigation. In a single-tab task, reuse the assigned tab with `open` and the latest page and document handles. Other tabs stay outside the task. The original tab stays open at finish. Call `previewFinish` to inspect `keptPageIds` and `closedPageIds`, then pass the same selection and `previewId` to `finishWorkspace`. If the service reports `finish_preview_changed`, preview the current selection again.
 
 The macOS desktop app groups task pages in native Chromium tab groups. Workspaces in the same application profile share sign-in state for the same site. Check the account shown on the page. Use the page handles belonging to the task. For a sign-in popup, find the child by `openerPageId` and `openedByOperationId`. Script workers follow the managed-page policy.
 
@@ -88,7 +88,7 @@ When an export popup disappears immediately, check `listDownloads` in the origin
 
 For `download` events with `state: "origin_denied"`, inspect `getWorkspace.blockedOrigins`. After confirming the exact file origin, use its `download` scope with `grantOrigin`. This allows attachments only. Check for an existing file before requesting another download. Single-tab grants cannot be expanded.
 
-Inspect `observe.blockedRequests` or `getWorkspace.blockedOrigins` for origin and resource type. Once in control, grant a recorded origin via `grantOrigin` using the latest `controlGeneration`, full `origin` and `scope`. The `resource` scope permits passive images, fonts, styles and media. The `navigation` scope permits documents and scripts. Observe again or rerun the original operation after granting access.
+Inspect `observe.blockedRequests` or `getWorkspace.blockedOrigins` for origin and resource type. In a multi-tab workspace, grant a recorded origin via `grantOrigin` using the latest `controlGeneration`, full `origin` and `scope`. The `resource` scope permits passive images, fonts, styles and media. The `navigation` scope permits documents and scripts. Wait for agent control before resuming page actions. Observe again before retrying.
 
 Call `finishWorkspace` with `workspaceId`, a unique `operationId` and `keepPageIds`. Selected pages become ordinary tabs. The other managed pages close. Retry with the same operation ID and page selection. Verify an `outcome_unknown` on the site. The user can also select tabs to keep in the workspace panel. Ordinary tabs opened outside the workspace need no cleanup.
 

@@ -65,7 +65,7 @@ test('managed login popups follow the originating click across workspaces and co
           await act(p,'Account page');assert.ok((await cli('observe',p)).text.includes('Private '+key));
         }
         assert.equal(await user.evaluate(()=>window.blurCount),0,'Managed popup must leave the foreground tab focused');
-        const {workspaceId}=await cli('createWorkspace',{name:'race'});const c={page:await cli('open',{workspaceId,url:base+'/race/'})};await act(c.page,'Foreign');await delay(100);
+        const {workspaceId}=await cli('createWorkspace',{name:'race',allowedOrigins:[base]});const c={page:await cli('open',{workspaceId,url:base+'/race/'})};await act(c.page,'Foreign');await delay(100);
         assert.deepEqual(hits,[]);assert.equal((await cli('getWorkspace',c.page)).pages.length,1);
         assert.ok((await service.hostCall('getWorkspace',c.page)).blockedOrigins.some(item=>item.origin===blocked));
         await act(c.page,'Delayed');await service.hostCall('takeControl',c.page);await delay(850);

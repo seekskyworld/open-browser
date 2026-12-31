@@ -42,6 +42,7 @@ export class AccessRegistry {
     for (const [name, definition] of [
       ['name', "TEXT NOT NULL DEFAULT ''"],
       ['agentName', "TEXT NOT NULL DEFAULT ''"],
+      ['adoptedNavigationOrigin', 'TEXT'],
       ['createdAt', 'INTEGER NOT NULL DEFAULT 0'],
       ['updatedAt', 'INTEGER NOT NULL DEFAULT 0'],
     ]) {
