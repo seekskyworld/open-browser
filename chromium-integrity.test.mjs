@@ -54,3 +54,15 @@ for (const target of ['darwin-arm64','darwin-x64','linux-x64','win32-x64']) {
     await assert.rejects(check(true),/architecture/);
   });
 }
+
+test('browser:install reaches source validation without waiting on its own module', async t=>{
+  const {spawnSync} = await import('node:child_process');
+  const src = await mkdtemp(path.join(tmpdir(),'ob-empty-checkout-'));
+  t.after(()=>rm(src,{recursive:true,force:true}));
+  const result = spawnSync(process.execPath,['runtime.mjs'],{
+    cwd:new URL('./',import.meta.url),encoding:'utf8',timeout:15000,
+    env:{...process.env,CHROMIUM_SRC:src},
+  });
+  assert.equal(result.status,1,result.stderr);
+  assert.match(result.stderr,/git rev-parse|CHROMIUM_SRC must point/);
+});

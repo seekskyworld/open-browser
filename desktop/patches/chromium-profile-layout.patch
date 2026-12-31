@@ -1,0 +1,37 @@
+diff --git a/chrome/browser/profiles/profile_impl.cc b/chrome/browser/profiles/profile_impl.cc
+--- a/chrome/browser/profiles/profile_impl.cc
++++ b/chrome/browser/profiles/profile_impl.cc
+@@ -130,4 +130,5 @@
+ #include "components/background_sync/background_sync_controller_impl.h"
+ #include "components/bookmarks/browser/bookmark_model.h"
++#include "components/bookmarks/common/bookmark_pref_names.h"
+ #include "components/browser_sync/sync_to_signin_migration.h"
+ #include "components/content_settings/core/browser/cookie_settings.h"
+@@ -248,4 +249,5 @@
+ #include "extensions/browser/extension_prefs.h"
+ #include "extensions/browser/extension_system.h"
++#include "extensions/browser/pref_names.h"
+ #endif
+ 
+@@ -1187,4 +1189,21 @@
+     CHECK(extension_prefs, base::NotFatalUntil::M162);
+     extension_prefs->MigrateObsoleteExtensionPrefs();
++    // Profiles created by the picker bypass the launcher's Default seed.
++    // Apply missing layout defaults before their first window is created.
++    const auto workspace_id = base::CommandLine::ForCurrentProcess()
++                                  ->GetSwitchValueASCII("open-browser-workspace-extension");
++    if (IsRegularProfile() && !workspace_id.empty()) {
++      auto* settings = GetPrefs();
++      if (!settings->HasPrefPath(prefs::kVerticalTabsEnabled)) {
++        settings->SetBoolean(prefs::kVerticalTabsEnabled, true);
++      }
++      if (!settings->HasPrefPath(bookmarks::prefs::kShowTabGroupsInBookmarkBar)) {
++        settings->SetBoolean(bookmarks::prefs::kShowTabGroupsInBookmarkBar, false);
++      }
++      // An explicit empty list means the user unpinned the action.
++      if (!settings->HasPrefPath(extensions::pref_names::kPinnedExtensions)) {
++        extension_prefs->SetPinnedExtensions({workspace_id});
++      }
++    }
+   }
+ #endif

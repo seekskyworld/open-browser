@@ -79,6 +79,11 @@ export async function engineExecutable() {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  if (bundled) console.log(await engineExecutable());
-  else console.log(await (await import('./desktop/build-engine.mjs')).prepareEngine());
+  // The source builder imports this module. Finish evaluating it before waiting for the builder.
+  const prepared = bundled ? engineExecutable() :
+    import('./desktop/build-engine.mjs').then(({prepareEngine}) => prepareEngine());
+  prepared.then(console.log).catch(error => {
+    console.error(error);
+    process.exitCode = 1;
+  });
 }

@@ -12,8 +12,9 @@ export function patches(platform, profile) {
   const dev = stable.replace('open-browser Keychain','open-browser Dev Safe');
   const capture = read(mac ? 'macos-capture-clock' : 'aura-capture');
   const keychain = profile === 'dev' ? dev : stable;
-  const id = createHash('sha256').update(JSON.stringify([revision,platform,profile,capture,keychain])).digest('hex');
+  const layout = read('profile-layout');
+  const id = createHash('sha256').update(JSON.stringify([revision,platform,profile,capture,keychain,layout])).digest('hex');
   const marker = 'open-browser-capture-' + id;
   return {marker, alternate:profile === 'dev' ? stable : dev,
-    patch:capture.replace('OPEN_BROWSER_CAPTURE_BUILD',marker) + '\n' + keychain};
+    patch:capture.replace('OPEN_BROWSER_CAPTURE_BUILD',marker) + '\n' + layout + '\n' + keychain};
 }

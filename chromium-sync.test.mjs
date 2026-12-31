@@ -24,8 +24,9 @@ function setup(t,platform='darwin') {
     git(repo,'config','core.hooksPath',path.join(repo,'.git/hooks'));
   }
   const key = 'components/os_crypt/common/keychain_password_mac.mm';
+  const layout = 'chrome/browser/profiles/profile_impl.cc';
   const targets = [key,'content/browser/web_contents/web_contents_impl.cc',
-    'ui/compositor/compositor.cc','ui/compositor/compositor.h','ui/compositor/compositor_unittest.cc'];
+    'ui/compositor/compositor.cc','ui/compositor/compositor.h','ui/compositor/compositor_unittest.cc',layout];
   for (const file of targets) write(path.join(src,file),'original\n');
   git(src,'add','.');
   git(src,'commit','-qm','baseline');
@@ -36,11 +37,12 @@ function setup(t,platform='darwin') {
     "const revision = '"+git(src,'rev-parse','HEAD')+"';"));
   write(path.join(app,'desktop/chromium-hooks.mjs'),read(new URL('./desktop/chromium-hooks.mjs',import.meta.url)));
   function patch(name,file,text) {
-    write(path.join(app,'desktop/patches/chromium-macos-'+name+'.patch'),
+    write(path.join(app,'desktop/patches/chromium-'+name+'.patch'),
       'diff --git a/'+file+' b/'+file+'\n--- a/'+file+'\n+++ b/'+file+'\n@@ -1 +1 @@\n-original\n+'+text+'\n');
   }
-  patch('keychain-service',key,'open-browser Keychain');
-  const update = value=>patch('capture-clock',targets[1],value);
+  patch('profile-layout',layout,'workspace layout');
+  patch('macos-keychain-service',key,'open-browser Keychain');
+  const update = value=>patch('macos-capture-clock',targets[1],value);
   update('capture');
   const aura = path.join(app,'desktop/patches/chromium-aura-capture.patch');
   write(aura,read(path.join(app,'desktop/patches/chromium-macos-capture-clock.patch')).replace('+capture','+OPEN_BROWSER_CAPTURE_BUILD'));
@@ -49,13 +51,14 @@ function setup(t,platform='darwin') {
       cwd:repo,encoding:'utf8',stdio:'pipe',env:{...process.env,CHROMIUM_SRC:src},
     });
   }
-  return {app,src,dir,run,update,clock:path.join(src,targets[1]),key:path.join(src,key)};
+  return {app,src,dir,run,update,layout:path.join(src,layout),clock:path.join(src,targets[1]),key:path.join(src,key)};
 }
 
-test('sync applies both patches, skips repeats and never replaces local changes',t=>{
-  const {app,src,run,update,clock,key} = setup(t);
+test('sync applies all patches, skips repeats and never replaces local changes',t=>{
+  const {app,src,run,update,clock,key,layout} = setup(t);
   const sync = (...args)=>run(app,'sync-chromium',...args);
-  assert.match(sync(),/updated: 2/);
+  assert.match(sync(),/updated: 3/);
+  assert.equal(read(layout),'workspace layout\n');
   assert.match(sync(),/updated: 0/);
   assert.match(sync('dev'),/updated: 1/);
   assert.equal(read(key),'open-browser Dev Safe\n');
@@ -95,9 +98,10 @@ test('opt-in hook syncs an updated patch on pull and leaves other hooks alone',
 
 for (const platform of ['linux','win32']) {
   test(platform+' updates the Aura marker without editing the macOS keychain', t=>{
-    const {app,run,clock,key} = setup(t,platform);
+    const {app,run,clock,key,layout} = setup(t,platform);
     const sync = (...args)=>run(app,'sync-chromium',...args);
-    assert.match(sync(),/updated: 1/);
+    assert.match(sync(),/updated: 2/);
+    assert.equal(read(layout),'workspace layout\n');
     const stable = read(clock);
     assert.match(stable,/^open-browser-capture-[a-f0-9]{64}/);
     assert.match(sync(),/updated: 0/);

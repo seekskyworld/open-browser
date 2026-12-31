@@ -9,13 +9,14 @@ import {patches, revision} from '../engine-patches.mjs';
 
 const keychain = 'components/os_crypt/common/keychain_password_mac.mm';
 const capture = 'content/browser/web_contents/web_contents_impl.cc';
-const macFiles = [keychain,capture,
+const commonFiles = [capture,'chrome/browser/profiles/profile_impl.cc'];
+const macFiles = [keychain,...commonFiles,
   ...['compositor.cc','compositor.h','compositor_unittest.cc'].map(name=>'ui/compositor/'+name)];
 
 export function syncChromium(src, profile = 'stable', platform = process.platform) {
   if (!src) throw new Error('Set CHROMIUM_SRC to the root of a dedicated Chromium src checkout.');
   const plan = patches(platform,profile);
-  const files = platform === 'darwin' ? macFiles : [capture];
+  const files = platform === 'darwin' ? macFiles : commonFiles;
   const cwd = realpathSync(src);
   const env = {...process.env};
   // A pull hook inherits repository-local Git variables from Open Browser.
