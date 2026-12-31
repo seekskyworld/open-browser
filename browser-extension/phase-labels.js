@@ -22,6 +22,7 @@ export const kinds = messageLabels({
 });
 
 const extensionErrors = messageLabels({
+  profile_not_connected: "This browser profile is not connected to the local service. Open the profile running your agent tasks.",
   host_unavailable: "The local service is disconnected. Start Open Browser and click Refresh.",
   host_timeout: "Open Browser received the request but the service timed out. Check the app and try again.",
   queue_full: "The service is busy. Try again shortly.",

@@ -30,7 +30,10 @@ const installedConsole = '/Applications/open-browser.app/Contents/Resources/app/
 const consoleDir = mac && stableSourceBuild && !testing && existsSync(installedConsole)
   ? installedConsole
   : path.join(extensionDir, 'console');
-export const persistentExtensions = [extensionDir, consoleDir].join(',');
+export const persistentExtensionArgs = [
+  '--load-extension=' + [extensionDir, consoleDir].join(','),
+  '--open-browser-workspace-extension=' + extensionId,
+];
 
 // Publish the keychain choice atomically with a new desktop profile. Switching an
 // existing profile between Chromium's two providers can invalidate its cookies.

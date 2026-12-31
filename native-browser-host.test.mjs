@@ -246,3 +246,23 @@ test('background page follows its target ID through delayed setup and a late mar
   native.targetInfo.browserContextId='other';
   await assert.rejects(context.resolveCreatedPage('target',marker));
 });
+
+test('restored profiles cannot claim the active profile console by registering first', async () => {
+  const connection = new EventEmitter();
+  connection.send = async method => {
+    assert.equal(method,'Target.getBrowserContexts');
+    return {defaultBrowserContextId:'active'};
+  };
+  const targets = ['secondary','active'].map(id=>({
+    type:'service_worker',targetId:id,browserContextId:id,url:'chrome-extension://test/worker.js',
+  }));
+  const attached = [];
+  const {context} = await createNativeBrowserSurface({connection,targets:{
+    listAllTargets:async()=>targets,
+    attachAny:async id=>{ attached.push(id); return {targetId:id,send:async()=>({})}; },
+  }});
+  try {
+    assert.deepEqual(attached,['active']);
+    assert.equal(context.targetBrowserContextId,'active');
+  } finally { await context.close(); }
+});

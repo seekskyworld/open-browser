@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { chromiumHost, extensionId } from './chromium-host.mjs';
 import { createNativeBrowserSurface, launchNativeBrowser } from './native-browser-host.mjs';
-import { persistentEngineExecutable, preparePersistentProfile, workerUrl } from './native-browser-config.mjs';
+import { persistentEngineExecutable, persistentExtensionArgs, preparePersistentProfile, workerUrl } from './native-browser-config.mjs';
 import { launchChromiumShell } from './chromium-shell.mjs';
 import { BrowserService } from './engine-service.mjs';
 import { desktopWorkspaces, extensionWorkspace, workspaceSyncView } from './workspace-state.mjs';
@@ -165,6 +165,64 @@ test('Chromium new-tab cockpit shows running agents and history only', async () 
     await context?.close();
     await rm(stateDir, { recursive: true, force: true });
   }
+});
+
+test('secondary Chromium profiles open the workspace console with vertical tabs and a pinned action', async t => {
+  const userDataDir = await mkdtemp(path.join(tmpdir(),'open-browser-secondary-'));
+  t.after(()=>rm(userDataDir,{recursive:true,force:true,maxRetries:6,retryDelay:200}));
+  await preparePersistentProfile(userDataDir);
+  const executablePath = await persistentEngineExecutable();
+  const file = path.join(userDataDir,'Profile 1','Preferences');
+  async function inspect() {
+    const browser = await launchNativeBrowser({executablePath,userDataDir,headless:true,
+      args:[...persistentExtensionArgs,'--profile-directory=Profile 1']});
+    try {
+      const {context} = await createNativeBrowserSurface(browser);
+      let host;
+      try {
+        host = await chromiumHost(context);
+        host.start(async method => method === 'listAgentHistory'
+          ? [{workspaceId:'past', name:'Profile history', state:'completed'}] : []);
+        const tab = await context.newPage();
+        await tab.goto('chrome://newtab/');
+        await tab.locator('iframe[title="open-browser"]').waitFor({timeout:5000});
+        assert.equal(await tab.evaluate(() => document.querySelector('iframe').src),
+          'chrome-extension://' + extensionId + '/newtab.html');
+        await tab.goto('chrome-extension://' + extensionId + '/newtab.html#standalone');
+        await tab.getByText('Profile history').waitFor({timeout:10000});
+        const pinned = await tab.evaluate(async () => (await chrome.action.getUserSettings()).isOnToolbar);
+        await tab.goto('chrome://settings/appearance');
+        const vertical = await tab.evaluate(async () => (await chrome.settingsPrivate.getPref('vertical_tabs.enabled')).value);
+        return {vertical,pinned};
+      } finally { host?.stop(); await context.close(); }
+    } finally { await browser.close(); }
+  }
+  assert.deepEqual(await inspect(),{vertical:true,pinned:true});
+  const prefs = JSON.parse(await readFile(file,'utf8'));
+  assert.equal(prefs.bookmark_bar.show_tab_groups,false);
+  prefs.vertical_tabs.enabled = false;
+  prefs.extensions.pinned_extensions = [];
+  await writeFile(file,JSON.stringify(prefs));
+  assert.deepEqual(await inspect(),{vertical:false,pinned:false});
+  assert.deepEqual(JSON.parse(await readFile(file,'utf8')).extensions.pinned_extensions,[]);
+});
+
+test('a console without a profile connection reports it promptly and recovers on connection', async t => {
+  const profileDir = await mkdtemp(path.join(tmpdir(),'open-browser-unconnected-'));
+  t.after(()=>rm(profileDir,{recursive:true,force:true,maxRetries:6}));
+  const context = await launchChromiumShell({profileDir,headless:true});
+  let host;
+  try {
+    const page = await context.newPage();
+    await page.goto('chrome-extension://' + extensionId + '/newtab.html#standalone');
+    await page.locator('#notice:not([hidden])').waitFor({timeout:9000});
+    assert.match(await page.locator('#notice').innerText(),/profile|资料/);
+    host = await chromiumHost(context);
+    host.start(async method => method === 'listAgentHistory'
+      ? [{workspaceId:'saved',name:'Reconnected history',state:'completed'}] : []);
+    await page.getByText('Reconnected history').waitFor({timeout:12000});
+    assert.equal(await page.locator('#notice').innerText(),'');
+  } finally { host?.stop(); await context.close(); }
 });
 
 test('existing Chromium profiles hide saved group chips while retaining bookmark bar settings', async () => {

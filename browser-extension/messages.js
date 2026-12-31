@@ -2,6 +2,7 @@
 
 // English message IDs are the fallback text. Only project-owned copy is translated.
 globalThis.openBrowserChinese = Object.freeze({
+  "This browser profile is not connected to the local service. Open the profile running your agent tasks.": "当前浏览器资料未连接本地服务。请打开正在运行 Agent 任务的浏览器资料。",
   "New workspace name": "新工作区名称",
   "Create workspace and assign tab": "创建工作区并交给 Agent",
   "Language": "语言",

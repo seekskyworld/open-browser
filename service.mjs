@@ -18,7 +18,7 @@ import { socketPath, stateDir, tokenPath, adminTokenPath, pidPath, serviceEngine
 import { errorEnvelope } from './error-envelope.mjs';
 import { createNativeCdpAdapter } from './native-cdp-adapter.mjs';
 import { createNativeBrowserSurface, launchNativeBrowser } from './native-browser-host.mjs';
-import { persistentEngineExecutable, persistentExtensions, persistentProfile, preparePersistentProfile } from './native-browser-config.mjs';
+import { persistentEngineExecutable, persistentExtensionArgs, persistentProfile, preparePersistentProfile } from './native-browser-config.mjs';
 
 function listen(server) {
   return new Promise((resolve, reject) => {
@@ -181,7 +181,7 @@ export async function startApplication({ headless = false, mode = 'service', onS
       executablePath: mode === 'chromium' ? await persistentEngineExecutable() : undefined,
       userDataDir: mode === 'chromium' ? persistentProfile : undefined,
       headless: mode === 'native' || headless,
-      args: mode === 'chromium' ? ['--load-extension=' + persistentExtensions, '--window-size=1240,860',
+      args: mode === 'chromium' ? [...persistentExtensionArgs, '--window-size=1240,860',
         ...(chromiumNetLog ? ['--log-net-log=' + chromiumNetLog, '--net-log-capture-mode=Default'] : []),
         ...(restoreSession ? ['--restore-last-session'] : []),
         ...(process.platform === 'linux' ? ['--class=open-browser', '--name=open-browser'] : [])] : [],

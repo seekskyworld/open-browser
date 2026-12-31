@@ -1,4 +1,4 @@
-import { extensionId, workerUrl, persistentEngineExecutable, persistentExtensionDir, persistentExtensions, persistentProfile, preparePersistentProfile } from './native-browser-config.mjs';
+import { extensionId, workerUrl, persistentEngineExecutable, persistentExtensionDir, persistentExtensionArgs, persistentProfile, preparePersistentProfile } from './native-browser-config.mjs';
 import { launchNativeBrowser, createNativeBrowserSurface } from './native-browser-host.mjs';
 
 /**
@@ -11,7 +11,7 @@ export async function launchChromiumShell({profileDir = persistentProfile, headl
     executablePath: await persistentEngineExecutable(),
     userDataDir: profileDir,
     headless,
-    args: ['--load-extension=' + persistentExtensions, '--window-size=1240,860',
+    args: [...persistentExtensionArgs, '--window-size=1240,860',
       ...(restoreSession ? ['--restore-last-session'] : []),
       ...(process.platform === 'linux' ? ['--class=open-browser', '--name=open-browser'] : []),
       ...(netLogPath ? ['--log-net-log=' + netLogPath, '--net-log-capture-mode=Default'] : [])],

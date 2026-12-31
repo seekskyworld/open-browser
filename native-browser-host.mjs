@@ -471,14 +471,16 @@ export class NativeBrowserContext extends EventEmitter {
   }
 
   async initialize() {
+    // The first restored target may belong to a different Chromium profile.
+    // Match the profile Chromium uses for new targets before attaching workers.
     const targets = await this.host.targets.listAllTargets();
-    for (const target of targets) {
-      if (this.isDefault && !this.targetBrowserContextId && target.browserContextId) {
-        this.targetBrowserContextId = target.browserContextId;
-        break;
-      }
+    if (this.isDefault && !this.targetBrowserContextId) {
+      const ids = new Set(targets.map(target => target.browserContextId).filter(Boolean));
+      if (ids.size > 1) throw new Error('Unable to identify the active Chromium profile');
+      this.targetBrowserContextId = ids.values().next().value;
     }
     await Promise.allSettled(targets.map(target => {
+      if (this.targetBrowserContextId && target.browserContextId !== this.targetBrowserContextId) return;
       if (target.type === 'page') return this.#page(target.targetId, target, {deferDomainInit: true});
       if (target.type === 'service_worker') return this.#worker(target.targetId, target);
       return Promise.resolve();
@@ -626,7 +628,11 @@ export class NativeBrowserSurface extends EventEmitter {
 }
 
 export async function createNativeBrowserSurface(host) {
+  // Resolve the owning profile before subscribing to target events. Chromium
+  // may restore several regular profiles, each with its own extension worker.
+  const {defaultBrowserContextId} = await host.connection.send('Target.getBrowserContexts');
   const context = new NativeBrowserContext(host, {isDefault: true});
+  context.targetBrowserContextId = defaultBrowserContextId;
   const browser = new NativeBrowserSurface(host, context);
   await context.initialize();
   return {browser, context};
