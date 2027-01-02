@@ -57,6 +57,10 @@ function setup(t,platform='darwin') {
 test('sync applies all patches, skips repeats and never replaces local changes',t=>{
   const {app,src,run,update,clock,key,layout} = setup(t);
   const sync = (...args)=>run(app,'sync-chromium',...args);
+  // Path aliases are fine, but a subdirectory of the right revision is not.
+  assert.throws(()=>execFileSync(process.execPath,['desktop/sync-chromium.mjs'],{
+    cwd:app,stdio:'pipe',env:{...process.env,CHROMIUM_SRC:path.join(src,'chrome')},
+  }),/must point to Chromium/);
   assert.match(sync(),/updated: 3/);
   assert.equal(read(layout),'workspace layout\n');
   assert.match(sync(),/updated: 0/);
