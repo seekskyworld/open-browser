@@ -8,7 +8,10 @@ import { signCode, signBundle, signingIdentity, verifyUpgrade } from './sign.mjs
 import { isDevelopmentBuild } from '../build-profile.mjs';
 import { chromiumBuild, chromiumVersion } from '../chromium-metadata.mjs';
 import { prepareEngine } from './build-engine.mjs';
+import { localMacPaths, localMacId, localMacDigest } from '../local-mac.mjs';
 
+const local = process.argv.includes('--local');
+if (local && isDevelopmentBuild) throw new Error('Local macOS builds require the stable profile');
 const archOption = process.argv.findIndex(value => value === '--arch');
 const requestedArch = archOption >= 0 ? process.argv[archOption + 1] : process.env.OPEN_BROWSER_TARGET_ARCH || process.arch;
 const compilerArch = requestedArch === 'x64' ? 'x86_64' : requestedArch;
@@ -22,8 +25,14 @@ if (requestedArch !== process.arch)
   throw new Error(t("This Node process is {0}. Build {1} on matching macOS hardware, with x64 Node under Rosetta, or on an x64 CI runner.", process.arch, requestedArch));
 process.env.OPEN_BROWSER_TARGET_ARCH = requestedArch;
 const engineSource = await prepareEngine();
-await import('./prebuild.mjs');
-const identity = signingIdentity();
+const prebuild = async () => { await import('./prebuild.mjs'); };
+if (isDevelopmentBuild) await prebuild();
+else {
+  const {prepareSourceLauncher} = await import('./source-launcher.mjs');
+  await prepareSourceLauncher(root,{prebuild,force:true});
+}
+const identity = local ? '-' : signingIdentity();
+if (local) process.env.OPEN_BROWSER_CODESIGN_TIMESTAMP = 'none';
 const build = chromiumBuild(process.platform, requestedArch);
 const out = path.join(root, 'dist');
 const cache = path.join(root, '.open-browser', 'build-cache');
@@ -54,7 +63,12 @@ try {
   execFileSync('tar', ['-xzf', archive, '-C', node, '--strip-components', '1',
     prefix + '/bin/node', prefix + '/LICENSE']);
   await copyFile(path.join(root, 'desktop/Info.plist'), path.join(contents, 'Info.plist'));
-  if (isDevelopmentBuild) {
+  if (local) {
+    const outerInfo = path.join(contents, 'Info.plist');
+    execFileSync('plutil', ['-replace', 'CFBundleIdentifier', '-string', localMacId, outerInfo]);
+    execFileSync('plutil', ['-replace', 'CFBundleDisplayName', '-string', 'open-browser Local', outerInfo]);
+    await writeFile(path.join(app, '.open-browser-local-stable'), 'local\n');
+  } else if (isDevelopmentBuild) {
     const outerInfo = path.join(contents, 'Info.plist');
     execFileSync('plutil', ['-replace', 'CFBundleIdentifier', '-string', 'local.open-browser.desktop-dev', outerInfo]);
     execFileSync('plutil', ['-replace', 'CFBundleName', '-string', 'open-browser Dev', outerInfo]);
@@ -106,9 +120,13 @@ try {
   execFileSync('/usr/bin/codesign',['--verify','--strict','--deep',bundle],{stdio:'inherit'});
   await checkEngine(engine,{branded:true});
   const outputName = isDevelopmentBuild ? 'open-browser-dev.app' : requestedArch === 'arm64' ? 'open-browser.app' : 'open-browser-x64.app';
-  const target = path.join(out, outputName);
+  const localPaths = localMacPaths(root, requestedArch);
+  const target = local ? localPaths.app : path.join(out, outputName);
+  const receipt = path.join(staging, 'local.sha256');
+  if (local) await writeFile(receipt, await localMacDigest(bundle) + '\n', {mode:0o600});
   const priorEngine = path.join(target, 'Contents/Resources/app/.open-browser/engine');
-  const entries = await readdir(priorEngine).catch(e => { if (e.code === 'ENOENT') return []; throw e; });
+  // Local builds never participate in Developer ID / Keychain upgrades.
+  const entries = local ? [] : await readdir(priorEngine).catch(e => { if (e.code === 'ENOENT') return []; throw e; });
   for (const entry of entries.filter(name => /^engine-.*-darwin-(arm64|x64)\.json$/.test(name))) {
     const prior = JSON.parse(await readFile(path.join(priorEngine, entry), 'utf8'));
     if (prior.profileVersion !== 2) continue;
@@ -119,7 +137,13 @@ try {
   }
   const old = path.join(staging, 'previous.app');
   try { await rename(target, old); } catch (e) { if (e.code !== 'ENOENT') throw e; }
-  try { await rename(bundle, target); }
+  try {
+    await rename(bundle, target);
+    if (local) {
+      try { await rename(receipt, localPaths.receipt); }
+      catch (error) { await rename(target, bundle); throw error; }
+    }
+  }
   catch (e) { await rename(old, target).catch(() => {}); throw e; }
   console.log(target);
 } finally {

@@ -167,7 +167,8 @@ static NSString *Text(id value) { return [value isKindOfClass:NSString.class] ? 
 - (BOOL)frontMatches:(CGRect)bounds {
     NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
 #ifdef OB_SOURCE
-    BOOL dev = [NSProcessInfo.processInfo.environment[@"OPEN_BROWSER_BUILD_PROFILE"] isEqual:@"dev"];
+    // Source Dev can also run against the installed Stable engine.
+    BOOL dev = [self.rootPrefix hasSuffix:@"/open-browser-dev.app/Contents/Resources/app/.open-browser/engine/"];
 #else
     BOOL dev = [NSBundle.mainBundle.bundleIdentifier isEqual:@"local.open-browser.desktop-dev"];
 #endif

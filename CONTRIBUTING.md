@@ -28,7 +28,7 @@ node --test service.integration.test.mjs
 
 Console 的新标签页外壳独立维护版本。常规应用升级只更新主扩展，保留 Console 的公钥、版本、安装路径和新标签页入口。`node desktop/verify-version.mjs` 会检查标识、版本和入口。如果确实需要变更外壳，请在升级测试中核对原有“保持现状”选择，并在有界面的 Chromium 中复测提示。
 
-在 macOS 上，两个源码启动命令均使用 Xcode 命令行工具临时编译 AppKit 启动器和底部控制条。请使用上述 npm 命令启动，直接运行 `node service.mjs --chromium` 会缺少原生控制条。控制条仅在前台任务标签中显示。
+在 macOS 上，Dev 使用 Xcode 命令行工具临时编译 AppKit 启动器和底部控制条。Stable 会缓存预检通过的原生启动器，源码、依赖或运行环境变化后重新预检和编译。请使用上述 npm 命令启动，直接运行 `node service.mjs --chromium` 会缺少原生控制条。控制条仅在前台任务标签中显示。
 
 ### 恢复本机任务与复用页面
 
@@ -42,9 +42,9 @@ Console 的新标签页外壳独立维护版本。常规应用升级只更新主
 
 ### 编译前回归检查
 
-在源码仓库运行 `npm run test:prebuild` 可单独检查，不启动日常工作区，也不生成安装包。请先运行 `npm ci` 和 `npm run browser:install`。源码启动入口 `npm run dev`、`npm run stable:source` 在需要新启动时执行检查。唤醒已有进程时无需重新编译。macOS 构建和 Windows/Linux 便携构建也直接调用 `desktop/prebuild.mjs`。版本不一致、必需测试文件缺失或用例失败都会中止后续步骤。
+在源码仓库运行 `npm run test:prebuild` 可单独检查，不启动日常工作区，也不生成安装包。请先运行 `npm ci` 和 `npm run browser:install`。源码启动入口 `npm run dev`、`npm run stable:source` 在首次启动或构建输入有变化时执行检查。唤醒已有进程时无需重新编译。macOS 构建和 Windows/Linux 便携构建也直接调用 `desktop/prebuild.mjs`。版本不一致、必需测试文件缺失或用例失败都会中止后续步骤。
 
-测试使用临时资料、本地页面和模拟事件。核心检查覆盖控件识别、遮挡与对话框、下载归属、交接权限和失败阻断。桌面集成还验证下载文件、原标签复用、工作区分组与崩溃恢复。macOS 使用已安装的签名引擎验证 Console 升级和悬浮栏。若没有安装 `/Applications/open-browser.app`，macOS 只执行核心检查并打印提示，首次安装后应再跑完整检查。维护测试清单时同步更新 `desktop/prebuild.mjs`，并用 `node --test prebuild.test.mjs` 验证失败时能阻止编译。
+测试使用临时资料、本地页面和模拟事件。核心检查覆盖控件识别、遮挡与对话框、下载归属、交接权限和失败阻断。桌面集成还验证下载文件、原标签复用、工作区分组与崩溃恢复。macOS 优先使用已准备好的测试引擎，否则会查找符合要求的签名引擎来验证 Console 升级和悬浮栏。维护测试清单时同步更新 `desktop/prebuild.mjs`，并用 `node --test prebuild.test.mjs` 验证失败时能阻止编译。
 
 ### 导出和控件回归测试
 

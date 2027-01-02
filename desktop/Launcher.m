@@ -11,7 +11,9 @@
 @property(strong) NSFileHandle *input;
 @property(strong) dispatch_queue_t writer;
 @property BOOL ready;
+@property BOOL pendingReopen;
 @property BOOL quitting;
+@property BOOL background;
 @end
 
 @implementation Launcher
@@ -19,7 +21,9 @@
 #ifdef OB_SOURCE
     NSURL *app = [NSURL fileURLWithPath:NSFileManager.defaultManager.currentDirectoryPath isDirectory:YES];
     NSURL *node = [NSURL fileURLWithPath:NSProcessInfo.processInfo.arguments[1]];
-    NSURL *engine = [NSURL fileURLWithPath:NSProcessInfo.processInfo.arguments[2]];
+    NSArray<NSString *> *args = NSProcessInfo.processInfo.arguments;
+    // Older standalone source launchers only pass the Node executable.
+    NSURL *engine = [NSURL fileURLWithPath:args.count > 2 ? args[2] : @"/Applications/open-browser.app/Contents/Resources/app/.open-browser/engine"];
     NSString *language = NSLocale.preferredLanguages.firstObject;
 #else
     NSURL *resources = NSBundle.mainBundle.resourceURL;
@@ -34,15 +38,16 @@
     environment[@"OPEN_BROWSER_SYSTEM_LOCALE"] = language ?: @"en";
     self.service.executableURL = node;
     __weak Launcher *owner = self;
-    BOOL manual = [NSBundle.mainBundle.bundleIdentifier isEqual:@"local.open-browser.desktop-dev"] &&
+    BOOL dev = [NSBundle.mainBundle.bundleIdentifier isEqual:@"local.open-browser.desktop-dev"];
+    BOOL manual = (dev || [NSBundle.mainBundle.bundleIdentifier isEqual:@"local.open-browser.desktop"]) &&
         ([NSProcessInfo.processInfo.arguments containsObject:@"--manual"] ||
-         (NSEvent.modifierFlags & NSEventModifierFlagOption));
+         (dev && (NSEvent.modifierFlags & NSEventModifierFlagOption)));
     if (manual) {
         // This launcher exits after handing an ordinary window to Chromium.
         // Never start the agent service or control bar for this profile.
-        environment[@"OPEN_BROWSER_BUILD_PROFILE"] = @"dev";
+        environment[@"OPEN_BROWSER_BUILD_PROFILE"] = dev ? @"dev" : @"stable";
         self.service.environment = environment;
-        self.service.arguments = @[[app URLByAppendingPathComponent:@"manual-browser.mjs"].path];
+        self.service.arguments = @[[app URLByAppendingPathComponent:@"manual-browser.mjs"].path, @"--manual"];
         self.service.terminationHandler = ^(NSTask *task) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (owner.quitting) { [NSApp replyToApplicationShouldTerminate:YES]; return; }
@@ -58,6 +63,7 @@
         }
         return;
     }
+    self.background = [environment[@"OPEN_BROWSER_BACKGROUND_START"] isEqualToString:@"1"];
     environment[@"OPEN_BROWSER_NATIVE_CDP"] = @"1";
     environment[@"OPEN_BROWSER_NATIVE_LIFECYCLE"] = @"1";
     self.service.environment = environment;
@@ -74,12 +80,14 @@
             [owner.bar stop];
             owner.ready = NO;
             if (owner.quitting) { [NSApp replyToApplicationShouldTerminate:YES]; return; }
+            if (task.terminationStatus != 0 && owner.background) exit(EXIT_FAILURE);
             if (task.terminationStatus != 0) [owner showError:OBLocalizedString(@"The local browser service exited. Check whether a service started from source is already running.")];
             [NSApp terminate:nil];
         });
     };
     NSError *error = nil;
     if (![self.service launchAndReturnError:&error]) {
+        if (self.background) { NSLog(@"%@", error.localizedDescription); exit(EXIT_FAILURE); }
         [self showError:error.localizedDescription]; [NSApp terminate:nil]; return;
     }
     self.bar = [[OBControlBar alloc] initWithEngineRoot:engine
@@ -116,7 +124,15 @@
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (!self.service.running || self.quitting) return;
                     NSDictionary *event = [message isKindOfClass:NSDictionary.class] ? message : nil;
-                    if (ready || [event[@"ready"] isEqual:@YES]) self.ready = YES;
+                    if (ready || [event[@"ready"] isEqual:@YES]) {
+                        self.ready = YES;
+                        if (self.pendingReopen) {
+                            self.pendingReopen = NO;
+                            [self sendEvent:@{@"event":@"desktop.open"}];
+                        }
+                    }
+                    if ([event[@"event"] isEqual:@"desktop.open.failed"])
+                        [self showError:OBLocalizedString(@"Could not open the browser window.")];
                     if ([event[@"event"] isEqual:@"desktop.bar"]) {
                         NSString *language = [event[@"locale"] isEqual:@"zh-CN"] ? @"zh-Hans" : @"en";
                         [NSUserDefaults.standardUserDefaults registerDefaults:@{@"OpenBrowserServiceLanguage":language}];
@@ -137,7 +153,8 @@
     [alert runModal];
 }
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)flag {
-    if (self.ready && self.service.running) kill(self.service.processIdentifier, SIGUSR2);
+    if (self.ready) [self sendEvent:@{@"event":@"desktop.open"}];
+    else self.pendingReopen = YES;
     return YES;
 }
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)app {
