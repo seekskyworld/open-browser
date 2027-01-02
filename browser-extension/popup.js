@@ -168,7 +168,7 @@ function render(w) {
   const sync = page.lastSyncedAt ? t("Last synced {0}", new Date(page.lastSyncedAt).toLocaleTimeString(globalThis.openBrowserI18n.locale)) : '';
   el('page-details').textContent = [page.origin, page.syncState === 'sync_pending' ? t("Syncing") : sync].filter(Boolean).join(' · ');
   el('status').textContent = t("{0} · Profile {1}", describe(w, page.mode), w.profileId);
-  el('control').textContent = page.unlockPending ? t("Retry takeover") : page.mode === 'human' ? t("Return to agent") : t("Take over this tab");
+  el('control').textContent = page.unlockPending ? t("Retry takeover") : page.mode === 'human' ? t("Hand back to agent") : t("Take over this tab");
   el('control').disabled = busy || (page.mode === 'transferring' && !page.unlockPending);
   el('uploads').hidden = page.mode !== 'agent';
   el('upload-origin').textContent = page.origin || '';

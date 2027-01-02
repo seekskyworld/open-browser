@@ -20,7 +20,7 @@ Send only `{"describe":"spatial"}` or `{"describe":"wait"}` to act for one actio
 
 ## Page ownership and input
 
-In agent mode, the managed page blocks human pointer, touch and keyboard input. The service opens a short dispatch window for each action and locks the page again afterward. The address bar, tabs and workspace bar stay available. Use the toolbar to take over, or click **Take over** at the bottom of the page on macOS. Manual takeover applies only to the selected tab. Check each page’s `mode` in `getWorkspace` and continue on other agent-controlled tabs. After **Return to agent**, call `reattachPage` for a fresh observation.
+In agent mode, the managed page blocks human pointer, touch and keyboard input. The service opens a short dispatch window for each action and locks the page again afterward. The address bar, tabs and workspace bar stay available. Use the toolbar to take over, or click **Take over** at the bottom of the page on macOS. Manual takeover applies only to the selected tab. Check each page’s `mode` in `getWorkspace` and continue on other agent-controlled tabs. After **Hand back to agent**, call `reattachPage` for a fresh observation.
 
 The desktop default is `fallback`, which captures input on the managed page. Read `getWorkspace.security.inputGuard` to identify the guard. The `native` guard requires a patched Chromium build. Both guard modes use the same native CDP driver.
 

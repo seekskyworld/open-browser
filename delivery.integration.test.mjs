@@ -96,7 +96,7 @@ test('paired Skill clients deliver the human-edited result once and read redacte
     (async()=>{
       const popup = await app.sharedContext.newPage();
       await popup.goto('chrome-extension://' + extensionId + '/popup.html');
-      await popup.getByRole('button',{name:msg("Return to agent")}).click();
+      await popup.getByRole('button',{name:msg("Hand back to agent")}).click();
     })()
   ]);
   assert.notEqual(fresh.controlGeneration,snap.controlGeneration);

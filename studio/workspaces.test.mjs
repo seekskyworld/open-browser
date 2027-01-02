@@ -81,7 +81,7 @@ test('studio tracks external work, groups by state and keeps the chosen workspac
     await groupRow(msg("Take over"), a.workspaceId).waitFor();
     await assert.rejects(api.observe(first));
     assert.match((await api.observe(firstB)).text, /独立工作区/);
-    await ui.getByRole('button', { name: msg("Return to agent") }).click();
+    await ui.getByRole('button', { name: msg("Hand back to agent") }).click();
     await groupRow(msg("Idle"), a.workspaceId).waitFor();
     const after = await api.observe(first);
     assert.equal(after.pageId, before.pageId);

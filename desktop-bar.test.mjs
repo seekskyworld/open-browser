@@ -144,21 +144,36 @@ int main(void) {
   OBControlBar *bar=[[OBControlBar alloc] initWithEngineRoot:[NSURL fileURLWithPath:@"/tmp"] servicePID:0 send:^(NSDictionary *info){abort();}];
   NSCAssert(bar.panel.ignoresMouseEvents, @"bar must not intercept page input");
   NSCAssert(!bar.panel.visible, @"never present this test window");
+  CGRect bounds = CGRectMake(0,0,1000,600);
+  NSDictionary *(^window)(CGRect) = ^NSDictionary *(CGRect rect) {
+    return @{(id)kCGWindowOwnerPID:@42, (id)kCGWindowLayer:@0,
+             (id)kCGWindowBounds:CFBridgingRelease(CGRectCreateDictionaryRepresentation(rect))};
+  };
+  NSDictionary *preview = window(CGRectMake(0,576,500,24));
+  NSCAssert(WindowListMatches(@[preview,window(bounds)],42,bounds), @"URL preview must not hide actions");
+  NSCAssert(!WindowListMatches(@[window(CGRectMake(0,0,800,500)),window(bounds)],42,bounds), @"other window in front");
   for (NSString *mode in @[@"agent",@"human",@"transferring"]) {
     [bar update:@{@"mode":mode,@"workspaceId":@"w",@"pageId":@"p",@"controlGeneration":@"g",@"windowId":@1,
       @"left":@0,@"top":@0,@"width":@1000,@"height":@600,@"viewportWidth":@900}];
-    [bar.panel setFrame:NSMakeRect(-4000,-4000,420,40) display:NO];
-    [bar.panel.contentView layoutSubtreeIfNeeded];
-    [bar layoutButtons];
-    NSCAssert(!NSIntersectsRect(bar.button.window.frame,bar.delivery.window.frame), @"buttons never overlap");
-    for(NSButton *button in @[bar.button,bar.delivery]){
-      NSCAssert(button.window!=bar.panel && button.window!=nil, @"separate input windows");
-      NSCAssert(NSContainsRect(bar.panel.frame,button.window.frame),@"buttons stay in bounds");
-      NSCAssert(NSWidth(button.window.frame)>5 && NSHeight(button.window.frame)>5,@"positive click area");
-      NSCAssert(!button.window.visible && !button.window.canBecomeKeyWindow, @"no focus theft");
-      NSCAssert(button.window.ignoresMouseEvents==!button.enabled,@"only active buttons accept input");
+    for (NSNumber *width in @[@900,@320,@190]) {
+      [bar layoutInBounds:bounds viewport:width.doubleValue screenTop:-4000];
+      NSCAssert(NSWidth(bar.panel.frame) <= width.doubleValue, @"fit narrow windows");
+      NSCAssert(!NSIntersectsRect(bar.toggle.window.frame,bar.delivery.window.frame), @"toggle clear of finish");
+      NSCAssert(!NSIntersectsRect(bar.button.window.frame,bar.delivery.window.frame), @"buttons never overlap");
+      for(NSButton *button in @[bar.button,bar.delivery]){
+        NSCAssert(button.window!=bar.panel && button.window!=nil, @"separate input windows");
+        NSCAssert(NSContainsRect(bar.panel.frame,button.window.frame),@"buttons stay in bounds");
+        NSCAssert(NSWidth(button.frame)>=button.cell.cellSize.width &&
+                  NSHeight(button.frame)>=button.cell.cellSize.height,@"full button title and bezel");
+        NSCAssert(!button.window.visible && !button.window.canBecomeKeyWindow, @"no focus theft");
+        NSCAssert(button.window.ignoresMouseEvents==!button.enabled,@"only active buttons accept input");
+      }
+      NSCAssert(bar.button.window!=bar.delivery.window,@"no click interception in the gap");
     }
-    NSCAssert(bar.button.window!=bar.delivery.window,@"no click interception in the gap");
+    [bar toggleBar:nil];
+    [bar layoutInBounds:bounds viewport:900 screenTop:-4000];
+    NSCAssert(NSWidth(bar.panel.frame)<50 && NSContainsRect(bar.panel.frame,bar.toggle.window.frame), @"restore available");
+    [bar toggleBar:nil];
   }
   [bar stop];
   NSLog(@"PASS AppKit pass-through and button windows");
@@ -166,7 +181,8 @@ int main(void) {
  return 0;
 }
 `;
-  execFileSync('clang',['-fobjc-arc','-fblocks','-Idesktop','-framework','Cocoa','-framework','QuartzCore',
+  execFileSync('clang',['-fobjc-arc','-fblocks','-Idesktop','-DOB_SOURCE','-framework','Cocoa','-framework','QuartzCore',
     '-x','objective-c','-','-o',binary],{input:source});
-  execFileSync(binary,{timeout:15000,stdio:'pipe'});
+  for (const locale of ['en','zh-Hans'])
+    execFileSync(binary,{timeout:15000,stdio:'pipe',env:{...process.env,OPEN_BROWSER_LOCALE:locale}});
 });

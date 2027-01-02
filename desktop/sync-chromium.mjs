@@ -17,14 +17,16 @@ export function syncChromium(src, profile = 'stable', platform = process.platfor
   if (!src) throw new Error('Set CHROMIUM_SRC to the root of a dedicated Chromium src checkout.');
   const plan = patches(platform,profile);
   const files = platform === 'darwin' ? macFiles : commonFiles;
-  const cwd = realpathSync(src);
+  // Windows TEMP may use an 8.3 alias (RUNNER~1) while Git reports the long
+  // path. Resolve both through the OS before comparing the checkout roots.
+  const cwd = realpathSync.native(src);
   const env = {...process.env};
   // A pull hook inherits repository-local Git variables from Open Browser.
   for (const key of execFileSync('git',['rev-parse','--local-env-vars'],{cwd,encoding:'utf8'}).trim().split('\n'))
     delete env[key];
   env.GIT_NO_REPLACE_OBJECTS = '1';
   const git = (args,input) => execFileSync('git',args,{cwd,env,input,encoding:'utf8',maxBuffer:8*1024*1024});
-  if (realpathSync(git(['rev-parse','--show-toplevel']).trim()) !== cwd ||
+  if (realpathSync.native(git(['rev-parse','--show-toplevel']).trim()) !== cwd ||
       git(['rev-parse','HEAD']).trim() !== revision)
     throw new Error('CHROMIUM_SRC must point to Chromium src at ' + revision);
   if (git(['diff','--cached','--name-only','HEAD','--',...files]))
@@ -60,7 +62,7 @@ export function syncChromium(src, profile = 'stable', platform = process.platfor
     const changed = [];
     for (const file of files) {
       hashes[file] = git(['rev-parse',':'+file]).trim();
-      if (realpathSync(path.join(cwd,file)) !== path.join(cwd,file))
+      if (realpathSync.native(path.join(cwd,file)) !== path.join(cwd,file))
         throw new Error('Unexpected symbolic link in Chromium patch path: ' + file);
       const current = git(['hash-object','--',file]).trim();
       if (current === hashes[file]) continue;
