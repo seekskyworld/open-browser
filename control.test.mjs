@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import { realpath, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { engineDir, sourceMacEngineDir } from './runtime.mjs';
 import test from 'node:test';
 import { chromiumBuild, chromiumRevision, chromiumVersion } from './chromium-metadata.mjs';
 import { launchBrowser, runBatch } from './control.mjs';
@@ -21,7 +21,10 @@ test('source builds use different pinned paths for each target', () => {
 });
 
 test('the app launches its private engine with fresh disposable profiles', async () => {
-  const root = await realpath(fileURLToPath(new URL('./.open-browser/engine/', import.meta.url)));
+  const root = await realpath(sourceMacEngineDir ?? engineDir);
+  const build = chromiumBuild();
+  const expected = path.join(root, build.directory, sourceMacEngineDir
+    ? 'open-browser.app/Contents/MacOS/open-browser' : build.executable);
   const profiles = [];
   const browsers = [];
   try {
@@ -32,8 +35,7 @@ test('the app launches its private engine with fresh disposable profiles', async
       const { product } = await session.send('Browser.getVersion');
       assert.equal(product.split('/')[1], chromiumVersion);
       const { arguments: args } = await session.send('Browser.getBrowserCommandLine');
-      assert.ok(args[0].endsWith(path.sep + path.normalize(chromiumBuild().executable)));
-      assert.ok((await realpath(args[0])).startsWith(root + path.sep));
+      assert.equal(await realpath(args[0]), expected);
       const userDir = args.filter(arg => arg.startsWith('--user-data-dir='));
       assert.equal(userDir.length, 1);
       const profile = await realpath(userDir[0].slice('--user-data-dir='.length));

@@ -38,6 +38,20 @@ export class OutputStore {
       file=>writeFile(file,data,{mode:0o600,flag:'wx'}),check);
   }
 
+  async publishDataset(workspaceId,format,records,rows,check) {
+    if(!['json','csv'].includes(format)) fail('invalid_params');
+    const cell=value=>{
+      const text=String(value ?? '');
+      const prefix=/^[\s\p{Cf}]*[=+@-]|^[\t\r\n]/u.test(text) ? "'" : '';
+      return '"'+prefix+text.replaceAll('"','""')+'"';
+    };
+    const data=format==='json' ? JSON.stringify(records)+'\n' :
+      '\uFEFF'+rows.map(row=>row.map(cell).join(',')).join('\r\n')+'\r\n';
+    const mime=format==='json'?'application/json':'text/csv';
+    return this.#publish(workspaceId,'dataset.'+format,mime,Buffer.byteLength(data),
+      file=>writeFile(file,data,{mode:0o600,flag:'wx'}),check);
+  }
+
   async #publish(workspaceId,name,mimeType,bytes,write,check) {
     if (!Number.isSafeInteger(bytes) || bytes > maxOutputBytes) fail('output_too_large');
     const outputId = randomUUID();

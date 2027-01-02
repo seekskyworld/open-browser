@@ -1,3 +1,14 @@
+export function validExtraction(input) {
+  if(!input || typeof input!=='object' || Array.isArray(input)) return false;
+  const {mode,index=0,limit=100}=input;
+  return Object.keys(input).every(k=>['mode','index','limit','scope','row','column','offset'].includes(k)) &&
+    ['table','list','article','form'].includes(mode) &&
+    (input.scope===undefined || ['active','background','all'].includes(input.scope)) &&
+    ['row','column','offset'].every(k=>input[k]===undefined || (Number.isSafeInteger(input[k]) && input[k]>=0)) &&
+    Number.isSafeInteger(index) && index>=0 &&
+    Number.isInteger(limit) && limit>=1 && limit<=100;
+}
+
 export function inspectDocument(options = {}) {
   const textOnly = options === true || options.textOnly;
   if (options.origins && (!options.origins.includes(self.origin) || !options.origins.includes(location.origin))) return null;
@@ -38,10 +49,11 @@ export function inspectDocument(options = {}) {
     const r=el.getBoundingClientRect();
     return r.right>region.x && r.left<region.x+region.width && r.bottom>region.y && r.top<region.y+region.height;
   }
-  const protectedText='script,style,noscript,canvas,input,textarea,select,[contenteditable]';
+  const protectedText='script,style,noscript,canvas,input,textarea,select'+(options.extract?'':',[contenteditable]');
   const collapsed = new Set();
   function* walk(root,mask,omit) {
-    const skip = mask === NodeFilter.SHOW_TEXT ? excluded + ',' + protectedText : excluded;
+    const skip = mask === NodeFilter.SHOW_TEXT ? excluded + ',' +
+      (options.extract?'script,style,noscript,canvas':protectedText) : excluded;
     const filter = node => node.nodeType === Node.ELEMENT_NODE && (node === omit || collapsed.has(node) || node.matches(skip))
       ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
     const walker = root => document.createTreeWalker(root, mask | NodeFilter.SHOW_ELEMENT, filter);
@@ -66,10 +78,17 @@ export function inspectDocument(options = {}) {
     let content='',position=0;
     if (root.nodeType === Node.ELEMENT_NODE && composedMatch(root, protectedText)) return {text:'',more:false};
     for(const node of walk(root,NodeFilter.SHOW_TEXT,omit)) {
-      if(node.nodeType!==Node.TEXT_NODE) continue;
-      const el=node.parentElement || node.getRootNode().host;
-      if(!el || !visible(el) || composedMatch(el,protectedText) || (scoped && (!intersects(el) || (options.area && areaFor(el)!==options.area)))) continue;
-      const value=node.textContent.trim();
+      const field=options.extract && node.nodeType===Node.ELEMENT_NODE &&
+        node.matches('input,textarea,select');
+      if(!field && node.nodeType!==Node.TEXT_NODE) continue;
+      const el=field?node:node.parentElement || node.getRootNode().host;
+      if(field) {
+        if(!visible(el) || el.matches('input:is([type=password i],[type=file i],[type=hidden i]),[autocomplete*=password i],[autocomplete*=one-time-code i]')) continue;
+      } else if(!el || !visible(el) || composedMatch(el,protectedText) ||
+          (scoped && (!intersects(el) || (options.area && areaFor(el)!==options.area)))) continue;
+      const value=!field ? node.textContent.trim() : el.localName==='select' ?
+        Array.from(el.selectedOptions,o=>o.label).join(', ') :
+        el.matches('[type=checkbox i],[type=radio i]') ? String(el.checked) : el.value;
       if(!value) continue;
       const piece=(position?' ':'')+value;
       const start=Math.max(0,offset-position);
@@ -175,6 +194,44 @@ export function inspectDocument(options = {}) {
     const {x,y,width,height}=front.getBoundingClientRect();
     foreground={role:front.getAttribute('role') || 'dialog',name:(label || front.getAttribute('aria-label') || '').slice(0,160),
       bounds:{x,y,width,height}};
+  }
+  if (options.extract) {
+    const {mode,index=0,limit=100,scope='active',row=0,column=0,offset=0}=options.extract;
+    const root=scope==='active' && front ? front : document;
+    const omit=scope==='background' ? front : undefined;
+    const selector={table:'table',list:'ul,ol',article:'article,main',form:'form,[role=form]'}[mode];
+    const readable=el=>visible(el) && !composedMatch(el,protectedText) && !omit?.contains(el);
+    let source,ordinal=0;
+    for(const candidate of root.querySelectorAll(selector)) {
+      if(readable(candidate) && ordinal++===index) { source=candidate; break; }
+    }
+    const rows=[];
+    const layer=front?'dialog':'page';
+    const result=next=>({summary:{mode,found:Boolean(source),rows,truncated:!!next,layer,...(next && {next})}});
+    if(!source) return result();
+    const items=mode==='table'?source.rows:mode==='list'?source.children:[source];
+    let remaining=24000, position=0, cellsLeft=4000;
+    for(const item of items) {
+      if(!readable(item) || (mode==='list' && item.localName!=='li')) continue;
+      const r=position++;
+      if(r<row) continue;
+      if(rows.length>=limit || !remaining || !cellsLeft) return result({row:r});
+      const cells=mode==='table'?Array.from(item.cells).filter(readable):[item];
+      const values=[];
+      rows.push(values);
+      for(let c=r===row?column:0;c<cells.length;c++) {
+        if(!remaining || !cellsLeft) return result({row:r,column:c});
+        const start=r===row && c===column?offset:0;
+        const padding=options.padding || 0, skip=Math.min(start,padding);
+        const value=textWindow(cells[c],remaining+skip+padding,start-skip,false,omit);
+        const length=Math.min(remaining,Math.max(0,value.text.length-skip));
+        values.push({padded:value.text,skip,length});
+        remaining-=length;
+        cellsLeft--;
+        if(value.more || value.text.length>skip+length) return result({row:r,column:c,offset:start+length});
+      }
+    }
+    return result();
   }
   if (options.canvas) {
     const root = front || document;

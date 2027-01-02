@@ -42,6 +42,16 @@ node --test service.integration.test.mjs
 
 To open the stable desktop browser, run `npm start`. Use `npm run start:dev` for an isolated development build with separate state, PID, socket, receipts and macOS app identity. The first macOS desktop build requires Xcode command line tools and a Developer ID Application certificate. If you already have a build, open `dist/open-browser.app`. For public GitHub DMG and ZIP releases, set a notarytool profile or CI credentials and run `npm run build:release-macos:arm64` or `npm run build:release-macos:x64`, then run `npm run release:verify-macos`. Windows and Linux support running from source and x64 portable builds. For a headless service, run `node service.mjs --headless`. [Platform prerequisites and packaging](Docs/desktop-packages.md)
 
+**Stable from source on macOS.** Run `npm run stable:source`. The launcher requires the current capture clock patch. It looks for a matching signed installation, then the Stable bundle in `dist`, and otherwise rebuilds using the verified cache or the checkout in `CHROMIUM_SRC`. It checks the patch marker, architecture, digests and signature before launch. Quit the old instance before switching to keep using the Stable profile. Run `npm run package:macos` to generate the app, ZIP and DMG.
+
+**Local Stable on macOS.** With the patched engine ready, run `npm run build:stable:local` to build with macOS ad hoc signing without a Developer ID. Quit the previous instance and run `npm run stable:local` (equivalent to `npm run stable:source -- --local`). The launcher verifies the app, engine and local build receipt. Keep the arm64 app at `dist/open-browser-local.app` and leave the repository's `.open-browser` directory in place. This build is for local use only. It keeps the existing Stable profile across launches. New profiles use a mock keychain and lack system Keychain protection for cookies. Profiles that already use the system Keychain require the Developer ID signed build.
+
+**Precompile the Stable source launcher.** macOS Stable builds run preflight checks and cache the native launcher. To force a fresh check and compile while an existing instance is running, use `npm run stable:source -- --prepare` or `npm run stable:source -- --local --prepare` for Local Stable. Preparation leaves the running service and windows alone. Changes to the source, dependencies or runtime trigger preparation on the next cold start. Every launch still verifies the engine and its signature, and checks the cached launcher digest before executing it.
+
+Use `npm run stable:source -- --local --background` to start Local Stable without raising a running instance. On cold start Chromium can still restore saved windows and tabs. If the initial connection to a newly launched Chromium fails, the service retries the handshake up to twice within the original deadline. Quitting the browser stops the service without restarting it.
+
+**Manual browsing from macOS Stable source.** With the signed Stable engine installed, run `npm run stable:manual`. This window runs without remote debugging or the agent extension. Its session stays in `~/.open-browser/manual-browser-profile/` and is unavailable to agent windows.
+
 **Manual browsing in macOS Dev.** Hold Option while launching Dev from Finder, or run `open -n ~/Applications/open-browser-dev.app --args --manual` if installed there. This starts a regular Chromium window without the agent service or control extension. It keeps its own cookies and history under `~/.open-browser/dev/manual-browser-profile/`. You cannot assign these tabs to agents. Launch Dev normally for agent tasks. Site verification may still be required.
 
 The default Agent mode controls Chromium through native CDP. It connects directly through `DevToolsActivePort`, and the native driver owns semantic observation, form actions, visual capture and input, target recovery and lifecycle events. `native-browser-host.mjs` starts Chromium and owns the protocol session directly.
@@ -80,7 +90,7 @@ For one explicit URL, an agent can use one `open` call to create a workspace and
 printf '%s\n' '{"url":"https://example.org","name":"Page check"}' | node cli.mjs open
 ```
 
-Contract v3 has seven tools and 33 operations. Upgrade the SDK, CLI, MCP and service together. Pass `name` to `open` for a new task or `workspaceId` to add a page. Use `workspace` with `getWorkspace` to list tasks or pass an ID for details. Use `act` with observed actions, `observeBefore:true` for a fresh observation, or an origin-bound `workflow`. Reuse the same `operationId` on retries. Under `activity`, `getOperation` includes diagnostics on failure and `listEvents` accepts `cursorOnly:true` for the current cursor.
+Contract v3 has seven tools and 34 operations. Upgrade the SDK, CLI, MCP and service together. Pass `name` to `open` for a new task or `workspaceId` to add a page. Use `workspace` with `getWorkspace` to list tasks or pass an ID for details. Use `act` with observed actions, `observeBefore:true` for a fresh observation, or an origin-bound `workflow`. Reuse the same `operationId` on retries. Under `activity`, `getOperation` includes diagnostics on failure and `listEvents` accepts `cursorOnly:true` for the current cursor.
 
 With a current observation, send the page handle, `documentId`, `controlGeneration`, a unique `operationId`, `actions` and `waitMs:3000` to `act`. Read the receipt immediately. If still queued or running, use `activity` with `getOperation`. Send only `{"describe":"wait"}` or `{"describe":"spatial"}` to `act` for a single action schema, `{"describe":"workflow"}` for the workflow request or `{"describe":"all"}` for every execution form. [See examples](skills/open-browser/references/operations.en.md).
 
@@ -130,6 +140,22 @@ Client tokens live under `~/.open-browser/`. Clients connect over a Unix socket 
 The default desktop profile lives at `~/.open-browser/open-browser-profile-v2/` on macOS and `~/.open-browser/open-browser-profile/` on Windows and Linux. New macOS desktop profiles use the system Keychain, with separate items for Stable (`open-browser Keychain`) and Dev (`open-browser Dev Safe`). Unmarked profiles created by the previous native launcher retain its mock keychain mode. Switching modes can make existing cookies unreadable. When backing up or moving a profile, preserve the entire directory, including hidden files, and the original keychain. Builders can select a signing identity with `OPEN_BROWSER_SIGN_IDENTITY`. macOS release credentials are read from `OPEN_BROWSER_NOTARY_PROFILE` or CI-provided API Key and Apple ID variables. [Build check](desktop/brand-keychain.py)
 
 </details>
+
+### Read tables, lists, articles and forms
+
+Call `observe` with the page handle and `extract:{"mode":"table"}`. You can also use `list`, `article` or `form`. Use `scope:"background"` to read behind a dialog. To resume, combine `data.next` with the original mode, scope and index. For batches, use `act` with workflow version 2. Check `pages` and `stopReason`, then call `files` with `exportDataset` before the receipt expires.
+
+The default active scope prefers dialogs. Background excludes the dialog. The `all` scope searches the document in order. Zero-based index selects one visible table, ul/ol, article/main or form. Ordinary field values, business codes and simple URL routes are preserved. Password fields, stored credentials and explicitly private regions remain protected.
+
+Each chunk holds at most 100 rows, 4000 cells and 24000 characters. Replace the previous position with next. Missing column and offset default to zero. Concatenate split cells in order. Start over after a page change.
+
+```json
+{"kind":"paginate","extract":{"mode":"table","index":0},"next":{"role":"button","name":"Next"},"maxPages":5}
+```
+
+Use the example as the final step. Version 2 supports fill, select and setChecked. Paging accepts 2–10 pages per batch and up to 32 expanded steps. Resume the current page on truncated. On unconfirmed, verify the next page before continuing. Prior pages remain available.
+
+Before the live receipt expires, call files → exportDataset with workspaceId, pageId, the original act operationId and format (json or csv). Use output.id with readOutput. JSON retains page and row structure. CSV prepends a page number and prefixes formula-like text with an apostrophe. Only collected data is exported.
 
 ## Results, profiles and client permissions
 

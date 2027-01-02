@@ -53,15 +53,21 @@ const observationScope = {
   cursor:id, limit:{type:'integer',minimum:1,maximum:180}, name:id, region,
 };
 const expectedState=object(stateFields,[]);
-// All workflow steps require the same semantic target.
+const extraction=object({mode:{enum:['table','list','article','form']},index:{type:'integer',minimum:0},
+  scope:{enum:['active','background','all']},row:{type:'integer',minimum:0},
+  column:{type:'integer',minimum:0},offset:{type:'integer',minimum:0},
+  limit:{type:'integer',minimum:1,maximum:100}},['mode']);
 const workflowStep={
-  ...object({target:semanticTarget,kind:{type:'string'},key:{type:'string',minLength:1,maxLength:80},
+  ...object({target:semanticTarget,kind:{type:'string'},value:{type:'string',maxLength:8192},checked:{type:'boolean'},key:{type:'string',minLength:1,maxLength:80},
     binding:{type:'string',maxLength:80,pattern:'^[a-zA-Z][a-zA-Z0-9_-]*$'},state:expectedState,timeoutMs:waitTime},['kind','target']),
   oneOf:[
     {properties:{kind:{const:'click'}},maxProperties:2},
     {properties:{kind:{const:'press'}},required:['key'],maxProperties:3},
     {properties:{kind:{enum:['upload','fillCredential']}},required:['binding'],maxProperties:3},
-    {properties:{kind:{const:'expect'},key:false,binding:false}},
+    {properties:{kind:{const:'fill'}},required:['value'],maxProperties:3},
+    {properties:{kind:{const:'select'},value:{maxLength:256}},required:['value'],maxProperties:3},
+    {properties:{kind:{const:'setChecked'}},required:['checked'],maxProperties:3},
+    {properties:{kind:{const:'expect'},key:false,binding:false,value:false,checked:false}},
   ],
 };
 // Each operation is registered once. Discovery, routing and validation share its schema.
@@ -98,13 +104,16 @@ const direct = register({
     {allOf:[{if:{required:['workspaceId']},then:forbid(Object.keys(taskFields)),else:{required:['name']}},
       {if:{required:['pageId']},then:{required:['workspaceId','documentId','controlGeneration']},else:forbid(['controlGeneration','documentId'])}]}],
   observe: ['For a known target use locator or name directly. Otherwise use brief for ranked controls, areas and alerts. Pass area to inspect a named group, expand for geometry, options, background or a masked screenshot, or cursor to continue.', {
-    ...page, ...observationScope,
+    ...page, ...observationScope, extract:extraction,
     expand:{type:'array',uniqueItems:true,maxItems:4,items:{type:'string',enum:['geometry','background','screenshot','options']}}
-  }, Object.keys(page)],
+  }, Object.keys(page),{if:{required:['extract']},then:forbid([...Object.keys(observationScope),'expand'])}],
   act: ['Use fresh documentId + controlGeneration and a unique operationId. Send actions or an origin-bound workflow. For a new observation use observeBefore:true with actions instead of both IDs. waitMs waits for a receipt. Send only describe to inspect a topic.', {
     ...page,operationId:id,documentId:id,controlGeneration:id,...batch,
     observeBefore:{const:true},...observationScope,waitMs:waitTime,
-    workflow:object({version:{const:1},origin:{type:'string',format:'uri'},steps:{type:'array',minItems:1,maxItems:32,items:workflowStep}}),
+    workflow:object({version:{enum:[1,2]},origin:{type:'string',format:'uri'},steps:{type:'array',minItems:1,maxItems:32,items:{oneOf:[
+      workflowStep,object({kind:{const:'extract'},extract:extraction}),
+      object({kind:{const:'paginate'},extract:extraction,next:semanticTarget,maxPages:{type:'integer',minimum:2,maximum:10}})
+    ]}}}),
     bindings:{type:'object',maxProperties:32,additionalProperties:{type:'string',minLength:1,maxLength:160}},
   }, ['workspaceId','pageId','operationId'], {allOf:[{oneOf:[
     {required:['actions','documentId','controlGeneration'],...forbid([...scopedFields,'workflow','bindings'])},
@@ -145,6 +154,8 @@ const pageTool = group('page', t("Capture or record a page, inspect a canvas or 
 });
 
 const filesTool = group('files', t("Prepare uploads, inspect downloads and read saved outputs."), {
+  exportDataset:['Export the current workflow result using its act operationId. CSV starts each row with the page number.',
+    {...page,operationId:id,format:{enum:['json','csv']}}],
   prepareUpload:['Prepare a reusable upload for this task and origin from a task outputId or generated base64 data and name. Never pass a local path.',
     {...page,origin:id,documentId:id,controlGeneration:id,outputId:id,name:{...id,maxLength:180},
       data:{type:'string',maxLength:196608},mimeType:{type:'string',maxLength:128}},

@@ -20,4 +20,6 @@ description: 通过本机 MCP 或 CLI 操作 Chromium，打开网页、接收授
 
 [示例、标签、按键和文件](references/operations.md) · [恢复](references/recovery.md)
 
-<!-- source-sha256: 808f11975505c2a666af433643724b8339cb4136f925844eb32befb24ccf12fe -->
+读取数据时，向 `observe` 传入页面句柄和 `extract:{"mode":"table"}`。也可选择 `list`、`article` 或 `form`。要读取弹窗背后的页面，使用 `scope:"background"`。续读时，将 `data.next` 和原来的 `mode`、`scope`、`index` 一起传入。一次性批量操作可使用 `act` 的第 2 版工作流。检查 `pages` 和 `stopReason` 后，及时调用 `files → exportDataset` 导出结果。
+
+<!-- source-sha256: 162bf068b5419578df49140ad55e41aa74c7d4af2bbf8f5959fd8ef0b8aedfc5 -->

@@ -575,7 +575,15 @@ test('shared Chromium profile keeps workspace targets, origins and lifetimes sep
   await assert.rejects(call('takeControl', { ...first, controlGeneration: 'old' }), { code: 'stale_control' });
   const sibling = (await call('getWorkspace', first)).pages.find(p => p.pageId !== first.pageId);
   const before = await call('observe', sibling);
+  const raise = t.mock.method(page, 'bringToFront', async () => {});
+  const selected = [];
+  service.selectTab = async target => { selected.push(target); };
   const human = await call('takeControl', { ...first, controlGeneration: a.controlGeneration });
+  assert.equal(selected.length, 1);
+  assert.equal(selected[0], page);
+  assert.equal(raise.mock.callCount(), 0);
+  raise.mock.restore();
+  delete service.selectTab;
   await assert.rejects(call('observe', first), {code:'workspace_under_user_control'});
   await assert.rejects(call('listConsole', first), {code:'workspace_under_user_control'});
   assert.equal((await call('observe', sibling)).controlGeneration, before.controlGeneration);
@@ -631,7 +639,12 @@ test('shared Chromium profile keeps workspace targets, origins and lifetimes sep
   await sleep(0);
   const during = await call('getWorkspace', second);
   proceed.resolve();
-  await Promise.all([openingPage, transfer]);
+  // Handoff won while extension registration was pending. The page remains
+  // available to the user, but the agent must not navigate it on resume.
+  await Promise.all([assert.rejects(openingPage, {code:'workspace_under_user_control'}), transfer]);
+  const transferred = service.workspaces.get(b.workspaceId).pages.get(pageId);
+  assert.equal(transferred.page.isClosed(), false);
+  assert.match(transferred.page.url(), /^about:blank/);
   assert.equal(during.pages.find(p => p.pageId === pageId).mode, 'transferring');
   await assert.rejects(call('observe', pending), {code:'workspace_under_user_control'});
   await call('observe', second);

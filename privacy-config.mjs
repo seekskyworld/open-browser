@@ -62,7 +62,7 @@ const keyValue = new RegExp(`(\\b${secretKey}\\b\\s*(?:=|:|->)\\s*)([^\\s,;&]+)`
 const bearer = /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+\/-]{8,}\b/giu;
 const jwt = /\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b/gu;
 
-function redactUrl(value) {
+function redactUrl(value, extracted) {
   let url;
   try { url = new URL(value); } catch { return value; }
   if (!['http:', 'https:'].includes(url.protocol)) return value;
@@ -70,18 +70,21 @@ function redactUrl(value) {
     if (new RegExp(`^${secretKey}$`, 'iu').test(key)) url.searchParams.set(key, '[redacted]');
   }
   // Fragments are client-side state and frequently contain OAuth tokens.
-  url.hash = '';
+  if (!extracted || !/^#\/[\w./-]*$/u.test(url.hash)) url.hash = '';
   return url.href;
 }
 
-export function redactSensitiveText(value, knownSecrets = []) {
+export function redactSensitiveText(value, knownSecrets = [], {extracted = false} = {}) {
   if (typeof value !== 'string' || !value) return value;
   let text = value;
   for (const secret of knownSecrets) {
     if (typeof secret === 'string' && secret.length) text = text.replaceAll(secret, '[redacted]');
   }
-  text = text.replace(/https?:\/\/[^\s<>"']+/giu, redactUrl);
-  text = text.replace(keyValue, '$1[redacted]');
+  text = text.replace(/https?:\/\/[^\s<>"']+/giu, url => redactUrl(url, extracted));
+  // A plain business label such as "code: ABC" is useful in extracted rows.
+  // Query parameters (including OAuth codes) still pass through redactUrl.
+  text = text.replace(keyValue, (match, key) =>
+    extracted && /^code\s*:/iu.test(key) ? match : key + '[redacted]');
   text = text.replace(bearer, '[redacted authorization]');
   text = text.replace(jwt, '[redacted token]');
   return text;

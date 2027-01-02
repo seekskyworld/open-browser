@@ -87,6 +87,23 @@ export interface ObserveOptions {
   cursor?: string;
 }
 export type ObservationExpansion = 'geometry'|'background'|'screenshot'|'options';
+export interface ExtractOptions {
+  mode:'table'|'list'|'article'|'form';
+  scope?:'active'|'background'|'all';
+  row?:number;
+  column?:number;
+  offset?:number;
+  index?:number;
+  limit?:number;
+}
+export interface ExtractResult {
+  mode:ExtractOptions['mode'];
+  next?:{row:number;column?:number;offset?:number};
+  found:boolean;
+  layer:'dialog'|'page';
+  rows:string[][];
+  truncated:boolean;
+}
 export interface InspectOptions extends ObserveOptions {
   expand?: ObservationExpansion[];
 }
@@ -138,6 +155,7 @@ interface CanvasAccess {
   visual?:'captureVisual';
 }
 export interface PageObservation extends PageHandle {
+  data?:ExtractResult;
   overview?: {visibility?:'visible'|'hidden'; title:string; viewport:{width:number;height:number}; layer:'dialog'|'page';
     areas?:Array<{name:string;controls:number}>; controls?:number; partial?:boolean; alerts?:string[];
     expand:ObservationExpansion[]; headings?:string[]; hasFrames?:boolean; dialogOverflow?:boolean};
@@ -203,12 +221,17 @@ export type WorkflowStep =
   | {kind:'press';target:WorkflowTarget;key:string}
   | {kind:'upload'|'fillCredential';target:WorkflowTarget;binding:string}
   | {kind:'expect';target:WorkflowTarget;state?:Pick<ObservedElement,'checked'|'pressed'|'expanded'|'selected'>;timeoutMs?:number};
+export type WorkflowStepV2 = WorkflowStep
+  | {kind:'fill'|'select';target:WorkflowTarget;value:string}
+  | {kind:'setChecked';target:WorkflowTarget;checked:boolean}
+  | {kind:'extract';extract:ExtractOptions}
+  | {kind:'paginate';extract:ExtractOptions;next:WorkflowTarget;maxPages:number};
 export interface WorkflowRequest {
   documentId:string;
   controlGeneration:string;
   operationId:string;
   waitMs?:number;
-  workflow:{version:1;origin:string;steps:readonly WorkflowStep[]};
+  workflow:{version:1;origin:string;steps:readonly WorkflowStep[]} | {version:2;origin:string;steps:readonly WorkflowStepV2[]};
   bindings?:Record<string,string>;
   /** Wall-clock budget shared by queueing and execution, up to 60 seconds. */
   timeoutMs?: number;
@@ -232,6 +255,8 @@ export interface OperationReceipt {
   navigation?: 'not_committed'|'document_committed'|'same_document';
   error?: string;
   obstruction?:{targetBounds:{x:number;y:number;width:number;height:number};element:string;inDialog:boolean;inputGuard:string;cause:'foreground_dialog'|'element_intercepts_pointer'|'unknown';nextAction:'inspect_dialog'|'observe_target';obstructionBounds?:{x:number;y:number;width:number;height:number};dialogBounds?:{x:number;y:number;width:number;height:number}};
+  pages?:ExtractResult[];
+  stopReason?:'unconfirmed'|'truncated'|'dialog'|'empty'|'no_next'|'max_pages'|'extracted';
   observation?: PageObservation;
   download?: {state:'kept';downloadId:string;outputId:string};
   delta?: {textPartial?:boolean;alerts?:string[];layer?:'dialog'|'page';changed?: ObservedElement[]; textChanged:boolean; text?:string; added:Array<{role:string;name:string}>; removed:Array<{role:string;name:string}>};
@@ -280,6 +305,7 @@ interface PageOperations {
 }
 
 interface FilesOperations {
+  exportDataset:[PageHandle & {operationId:string;format:'json'|'csv'}, {output:OutputManifest;rowCount:number;truncated:boolean}];
   prepareUpload: [PageHandle & {origin:string;documentId:string;controlGeneration:string} &
     ({outputId:string}|{name:string;data:string;mimeType?:string}), TaskFile];
   listUploads: [{workspaceId:string}, TaskFile[]];
@@ -339,6 +365,7 @@ interface Group<T> {
 /** The SDK, CLI, MCP and local service share these seven tools. */
 export interface OpenBrowserV1 {
   open(input: (OpenOptions & {workspaceId?:never}) | {workspaceId:string;url:string;name?:never;pageId?:never} | {workspaceId:string;url:string;pageId:string;documentId:string;controlGeneration:string}, options?: CallOptions): Promise<PageHandle>;
+  observe(input: PageHandle & {extract:ExtractOptions}, options?:CallOptions): Promise<PageObservation & {data:ExtractResult}>;
   observe(input: PageHandle & InspectOptions, options?: CallOptions): Promise<PageObservation>;
   /** Offline schema only. wait and spatial describe one actions[] item. */
   act(input:{describe:'all'|'workflow'|'wait'|'spatial'}, options?:CallOptions): Promise<ToolSchema>;
