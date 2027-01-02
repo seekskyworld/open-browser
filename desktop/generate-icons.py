@@ -20,9 +20,8 @@ def resize(image, size, destination):
 with TemporaryDirectory() as temp:
     iconset = Path(temp) / 'open-browser.iconset'
     iconset.mkdir()
-    for size in (16, 32, 128, 256, 512):
-        for scale, suffix in ((1, ''), (2, '@2x')):
-            resize(source, size * scale, iconset / f'icon_{size}x{size}{suffix}.png')
+    subprocess.run(['xcrun', 'swift', str(root / 'desktop/mac-iconset.swift'),
+                    str(source), str(iconset)], check=True)
     subprocess.run(['iconutil', '-c', 'icns', str(iconset), '-o', str(desktop / 'open-browser.icns')], check=True)
 
     sizes = (16, 32, 48, 128, 256)
