@@ -45,12 +45,81 @@ function evaluateWorker(host, pageFunction, arg) {
   return withWorkerTimeout(host.evaluate(pageFunction, arg), WORKER_EVAL_TIMEOUT_MS);
 }
 
+// Only explicit desktop requests may raise a window. Use the browser session
+// even when the last tab (and every extension worker) has disappeared.
+async function showWindow(context) {
+  const deadline = Date.now() + 8000;
+  const send = (method, params = {}) => {
+    const timeoutMs = deadline - Date.now();
+    if (timeoutMs <= 0) throw extensionError('window_timeout', 'window_timeout');
+    return context.host.connection.send(method, params, {timeoutMs});
+  };
+  const {targetInfos} = await send('Target.getTargets');
+  await context.refreshDefaultContext?.(Math.max(1,deadline-Date.now()));
+  const pages = targetInfos.filter(t => t.type === 'page' && !t.subtype &&
+    !t.url.startsWith('devtools:') &&
+    t.browserContextId === context.targetBrowserContextId);
+  let targetId, windowId, bounds;
+  for (const page of pages) {
+    const win = await send('Browser.getWindowForTarget', {targetId:page.targetId});
+    targetId = page.targetId;
+    ({windowId, bounds} = win);
+    if (bounds.windowState !== 'minimized') break;
+  }
+  if (!targetId) {
+    ({targetId} = await send('Target.createTarget', {url:'chrome://newtab/', newWindow:true}));
+    ({windowId, bounds} = await send('Browser.getWindowForTarget', {targetId}));
+  }
+  if (bounds.windowState === 'minimized')
+    await send('Browser.setWindowBounds', {windowId, bounds:{windowState:'normal'}});
+  await send('Target.activateTarget', {targetId});
+  do {
+    const win = await send('Browser.getWindowForTarget', {targetId});
+    if (win.windowId === windowId && ['normal','maximized','fullscreen'].includes(win.bounds.windowState)
+        && win.bounds.width > 0 && win.bounds.height > 0) return;
+    await delay(75);
+  } while (Date.now() < deadline);
+  throw extensionError('window_not_visible', 'window_not_visible');
+}
+
 // No page bindings, shared secret or loopback listener. Only our packaged
 // extension's service worker can submit desktop control requests.
 export async function chromiumHost(context) {
-  // A translated Intel renderer can take longer to register its first worker.
-  const workerTimeout = process.platform === 'darwin' && process.arch === 'x64' ? 60_000 : 10_000;
-  const findWorker = () => context.serviceWorkers().find(isHost);
+  const workerTimeout = 3000;
+  const findWorker = () => context.serviceWorkers().find(w => isHost(w) && !w.nativePage?.closed);
+  let showing, waking;
+  // ServiceWorker is a page domain. Never create a foreground tab to wake it.
+  async function groupWorker(session) {
+    const refresh = () => context.refreshExtensionWorker ? context.refreshExtensionWorker() : findWorker();
+    const current = await withWorkerTimeout(refresh(), 1000);
+    if (current) return current;
+    waking ??= (async () => {
+      const started = Date.now();
+      let outcome = 'unavailable';
+      try {
+        const options = {timeoutMs:750};
+        await session.send('ServiceWorker.enable', {}, options);
+        await session.send('ServiceWorker.startWorker', {scopeURL:new URL('/', workerUrl).href}, options);
+        outcome = 'not_found';
+      } catch { outcome = 'start_failed'; }
+      try {
+        for (let attempt = 0; attempt < 8; attempt++) {
+          const remaining = workerTimeout - (Date.now() - started);
+          if (remaining <= 0) break;
+          const host = await withWorkerTimeout(refresh(), remaining);
+          if (host) {
+            outcome = 'rebound';
+            return host;
+          }
+          await delay(Math.min(remaining, 100 * (attempt+1)));
+        }
+        throw workerTimeoutError();
+      } finally {
+        console.error('[extension.wake]', JSON.stringify({outcome, elapsedMs:Date.now()-started}));
+      }
+    })().finally(() => { waking = undefined; });
+    return waking;
+  }
   const worker = async timeoutMs => {
     const current = findWorker();
     if (current) return current;
@@ -68,7 +137,16 @@ export async function chromiumHost(context) {
       await new Promise(resolve => setTimeout(resolve, 50));
     return globalThis.openBrowserSetLocale(value);
   }, settings);
-  await updateLanguage(await worker(), interfaceLanguage());
+  let languageHost;
+  const initialize = host => {
+    if (stopped || !isHost(host) || host === languageHost) return;
+    languageHost = host;
+    lastState = undefined;
+    changed();
+    void updateLanguage(host, interfaceLanguage()).catch(() => {
+      if (languageHost === host) languageHost = undefined;
+    });
+  };
   // The starter tab may load before unpacked extensions register. Give Chromium
   // one chance to resolve its own new-tab URL, without redirecting future tabs.
   const startupTabs = context.pages?.() ?? [];
@@ -107,6 +185,8 @@ export async function chromiumHost(context) {
     revision++;
     wakeSync?.();
   }
+  context.on?.('serviceworker', initialize);
+  if (findWorker()) initialize(findWorker());
   const allowed = new Set(desktopCapabilities);
 
   async function respond(host, request, call) {
@@ -146,9 +226,11 @@ export async function chromiumHost(context) {
       try {
         const state = await list();
         const signature = JSON.stringify(state);
-        if (signature !== lastState) {
-          await evaluateWorker(await worker(), items => globalThis.openBrowserSync(items), state);
-          lastState = signature;
+        const host = findWorker();
+        if (host && languageHost !== host) initialize(host);
+        if (host && signature !== lastState) {
+          await evaluateWorker(host, items => globalThis.openBrowserSync(items), state);
+          if (host === findWorker()) lastState = signature;
         }
       } catch { lastState = undefined; }
       if (!stopped && revision === startRevision) await new Promise(resolve => {
@@ -256,7 +338,15 @@ export async function chromiumHost(context) {
       try {
         const { targetInfo } = await session.send('Target.getTargetInfo');
         const args = { targetId: targetInfo.targetId, workspaceId, name, mode, agentName, pageId, controlGeneration, preserveGroup, groupMode };
-        await evaluateWorker(await worker(), info => globalThis.openBrowserGroup(info), args);
+        // A reattached MV3 worker can accept evaluations before its module
+        // has registered the grouping handler. Only poll readiness, never replay a group.
+        await evaluateWorker(await groupWorker(session), async info => {
+          for (let i = 0; i < 40 && typeof globalThis.openBrowserGroup !== 'function'; i++)
+            await new Promise(resolve => setTimeout(resolve, 50));
+          if (typeof globalThis.openBrowserGroup !== 'function')
+            throw new Error('extension_group_not_ready');
+          return globalThis.openBrowserGroup(info);
+        }, args);
         if (pageId && !effects.has(pageId)) {
           effects.track(page, session, workspaceId, pageId);
           retained = true;
@@ -271,13 +361,16 @@ export async function chromiumHost(context) {
       lastState = undefined;
       changed();
     },
-    async show() { await evaluateWorker(await worker(), () => globalThis.openBrowserShow()); },
+    show() {
+      showing ??= showWindow(context).finally(() => { showing = undefined; });
+      return showing;
+    },
     clickBar,
     start(call, onBar, listForSync = async () => (await call('getWorkspace')).map(ws => extensionWorkspace(ws))) {
       void requests(call);
       void sync(listForSync);
       if (onBar) void watchFrontTab(onBar);
     },
-    stop() { stopped = true; changed(); },
+    stop() { context.off?.('serviceworker', initialize); stopped = true; changed(); },
   };
 }

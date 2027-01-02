@@ -180,8 +180,12 @@ export async function handOff(service, ws, pageId, focus = true, expectedGenerat
     state.mode = 'human';
     service.store.event(ws.owner, ws.id, 'control', state.mode, null, null, target && {pageId:target.id});
     service.notify(ws);
-    if (focus && tab && !tab.dialog && !tab.page.isClosed())
-      await tab.page.bringToFront().catch(() => {});
+    if (focus && tab && !tab.dialog && !tab.page.isClosed()) {
+      // A handoff can finish after the user has switched applications.
+      // Only an explicit showPage should raise the desktop window.
+      if (service.selectTab) await service.selectTab(tab.page).catch(() => {});
+      else await tab.page.bringToFront().catch(() => {});
+    }
     await refreshControlGroups(service, ws, target);
     return transitionView(ws, target);
   })().finally(() => { state.handoff = null; });

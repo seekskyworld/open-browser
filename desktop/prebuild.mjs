@@ -5,6 +5,9 @@ import {existsSync, mkdtempSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {findInstalledMacApp,stableMacBundle} from '../installed-mac.mjs';
+import {patches} from '../engine-patches.mjs';
+import {chromiumBuild} from '../chromium-metadata.mjs';
 
 const root = fileURLToPath(new URL('../',import.meta.url));
 const state = mkdtempSync(path.join(tmpdir(),'ob-prebuild-'));
@@ -23,19 +26,29 @@ try {
     'page-observation.test.mjs','observation-boundaries.test.mjs','observation-layers.test.mjs','access-registry.test.mjs',
   ];
   const mac = process.platform === 'darwin';
-  const installed = mac && existsSync(path.join(root,'.open-browser/engine',process.env.OPEN_BROWSER_BUILD_PROFILE || 'stable'));
   env.OPEN_BROWSER_BUILD_PROFILE = process.env.OPEN_BROWSER_BUILD_PROFILE || 'stable';
-  env.OPEN_BROWSER_TEST_ENGINE = '1';
-  if (installed && env.OPEN_BROWSER_BUILD_PROFILE === 'stable') env.OPEN_BROWSER_STABLE_SOURCE = '1';
-  if (!mac || installed) {
-    suites.push('downloads.test.mjs','downloads-origin.test.mjs','managed-popup.test.mjs',
-      'ordinary-tabs.integration.test.mjs','tab-adoption.integration.test.mjs',
-      'managed-restore.test.mjs','tab-recovery.test.mjs','tab-crash-recovery.test.mjs',
-      'chromium-host.test.mjs');
-    if (mac) suites.push('console-upgrade.test.mjs','desktop-bar.test.mjs');
-  } else {
-    console.warn('No prepared macOS engine. Running core checks only. Re-run test:prebuild after npm run browser:install for desktop integration coverage.');
+  const profile = env.OPEN_BROWSER_BUILD_PROFILE;
+  const prepared = mac && existsSync(path.join(root,'.open-browser/engine',profile,chromiumBuild().manifest));
+  const stableBundle = mac && profile === 'stable' && existsSync(stableMacBundle(root));
+  // During a build the staged app does not exist yet. Test the prepared
+  // Chromium cache before attempting to run the signed desktop bundle.
+  const source = mac && !prepared && (stableBundle || findInstalledMacApp({
+    marker:profile === 'stable' ? patches('darwin',profile).marker : undefined,
+  }));
+  if (!source) env.OPEN_BROWSER_TEST_ENGINE = '1';
+  if (mac) {
+    if (profile === 'stable') env.OPEN_BROWSER_STABLE_SOURCE = '1';
+    if (source && profile === 'dev') env.OPEN_BROWSER_LOCAL_DEV = '1';
+    // Some CDP tests open local HTTP servers before launching the browser.
+    // Check the same isolated engine first so a missing build cannot hang them.
+    run('--input-type=module','-e',
+      "import {persistentEngineExecutable} from './native-browser-config.mjs'; await persistentEngineExecutable()");
   }
+  suites.push('downloads.test.mjs','downloads-origin.test.mjs','managed-popup.test.mjs',
+    'ordinary-tabs.integration.test.mjs','tab-adoption.integration.test.mjs',
+    'managed-restore.test.mjs','tab-recovery.test.mjs','tab-crash-recovery.test.mjs',
+    'chromium-host.test.mjs');
+  if (mac) suites.push('console-upgrade.test.mjs','desktop-bar.test.mjs','local-mac.test.mjs','native-browser-host.test.mjs');
   // Node can silently ignore a missing file when other test paths match.
   for (const file of suites) {
     if (!existsSync(path.join(root,file))) throw new Error('Missing prebuild suite: '+file);

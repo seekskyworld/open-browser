@@ -1,4 +1,5 @@
 import { canNavigate } from './network-policy.mjs';
+import {validExtraction} from './page-observation.mjs';
 import { perform } from './action-execution.mjs';
 // A template describes a site, semantic controls and success conditions. Runtime
 // bindings refer to grants previously issued by the local service.
@@ -27,14 +28,40 @@ export function workflowRequest(params) {
   fields(params,['workflow','bindings','workspaceId','pageId','documentId','controlGeneration','operationId','timeoutMs','waitMs']);
   if(timeoutMs!==undefined && (!Number.isInteger(timeoutMs) || timeoutMs<1 || timeoutMs>60000)) invalid();
   fields(workflow,['version','origin','steps']);
-  if(workflow.version!==1 || !Array.isArray(workflow.steps) || !workflow.steps.length || workflow.steps.length>32) invalid();
+  if(![1,2].includes(workflow.version) || !Array.isArray(workflow.steps) || !workflow.steps.length || workflow.steps.length>32) invalid();
   const origin=URL.parse(workflow.origin);
   if(!origin || !['http:','https:'].includes(origin.protocol) || origin.origin!==workflow.origin) invalid();
   if(!bindings || typeof bindings!=='object' || Array.isArray(bindings)) invalid();
   const keys=new Set();
-  const actions=workflow.steps.map(step=>{
+  const actions=workflow.steps.flatMap((step,index)=>{
+    if(workflow.version===1 && !['click','press','upload','fillCredential','expect'].includes(step?.kind)) invalid();
+    if(step?.kind==='extract' || step?.kind==='paginate') {
+      const paging=step.kind==='paginate';
+      fields(step,paging?['kind','extract','next','maxPages']:['kind','extract']);
+      if(index!==workflow.steps.length-1) invalid();
+      if(!validExtraction(step.extract)) invalid();
+      const {mode,index:source=0,limit=100}=step.extract;
+      const {scope='active',row=0,column=0,offset=0}=step.extract;
+      const read={kind:'extract',extract:{mode,index:source,limit,scope,row,column,offset}};
+      if(!paging) return read;
+      if(!Number.isInteger(step.maxPages) || step.maxPages<2 || step.maxPages>10) invalid();
+      const next={kind:'click',target:target(step.next),optionalNext:true};
+      const firstChunk={kind:'extract',extract:{mode,index:source,limit,scope}};
+      return [read,...Array.from({length:step.maxPages-1},()=>[next,firstChunk]).flat()];
+    }
     const action={kind:step?.kind,target:target(step?.target)};
     switch(action.kind) {
+      case 'fill':
+      case 'select':
+        fields(step,['kind','target','value']);
+        if(typeof step.value!=='string' || step.value.length>(step.kind==='fill'?8192:256)) invalid();
+        action.value=step.value;
+        break;
+      case 'setChecked':
+        fields(step,['kind','target','checked']);
+        if(typeof step.checked!=='boolean') invalid();
+        action.checked=step.checked;
+        break;
       case 'click':
         fields(step,['kind','target']);
         break;
@@ -66,6 +93,7 @@ export function workflowRequest(params) {
     }
     return action;
   });
+  if(actions.length>32) invalid();
   fields(bindings,[...keys]);
   return {workspaceId,pageId,documentId,controlGeneration,operationId,waitMs, ...(timeoutMs!==undefined && {timeoutMs}), [workflowOrigin]:origin.origin,actions};
 }
@@ -85,8 +113,41 @@ export async function performWorkflow(service,ws,tab,params,op,fail) {
   receipt.phase='running';
   check();
   if(tab.documentId!==params.documentId) fail('stale_document');
-  for(let index=0; index<params.actions.length; index++) {
+  // Keep extracted content out of the durable operation journal.
+  const pages=[],seen=new Set();
+  let sourceDocument, stopReason;
+  steps: for(let index=0; index<params.actions.length; index++) {
     let step=params.actions[index];
+    if(step.kind==='extract') {
+      const deadline=Date.now()+5000;
+      let candidate;
+      receipt.phase='verifying';
+      for(;;) {
+        check();
+        const {data,documentId}=await service.observe(ws,tab,{extract:step.extract},true);
+        check();
+        const key=JSON.stringify([documentId,tab.page.url(),data.rows]);
+        // Do not click again on a transient loading row or a repeated page.
+        if(data.found && (!pages.length || (data.rows.length && !seen.has(key) && candidate===key))) {
+          sourceDocument=documentId;
+          pages.push(data);
+          seen.add(key);
+          receipt.completedSteps++;
+          stopReason=data.truncated?'truncated':data.layer==='dialog'?'dialog':!data.rows.length?'empty':undefined;
+          if(stopReason) break steps;
+          break;
+        }
+        candidate=data.found?key:undefined;
+        if(Date.now()>=deadline) {
+          if(!pages.length) fail('wait_timeout');
+          stopReason='unconfirmed';
+          sourceDocument=documentId;
+          break steps;
+        }
+        await new Promise(resolve=>setTimeout(resolve,100));
+      }
+      continue;
+    }
     const next=params.actions[index+1];
     // Normalized locators include the scope. Share a fresh binding only between
     // an assertion and its immediately following press, never across a write.
@@ -102,6 +163,13 @@ export async function performWorkflow(service,ws,tab,params,op,fail) {
       if(view.match.status==='ambiguous') fail('target_ambiguous');
       element=view.elements[0];
       if(step.kind!=='expect') {
+        if(step.optionalNext) {
+          if(view.documentId!==sourceDocument) fail('stale_document');
+          if(view.foreground || !element) {
+            stopReason=view.foreground?'dialog':'no_next';
+            break steps;
+          }
+        }
         if(!element) fail('target_missing');
         break;
       }
@@ -120,10 +188,16 @@ export async function performWorkflow(service,ws,tab,params,op,fail) {
       check();
       step=params.actions[++index];
     }
-    const {target,...action}=step;
+    const {target,optionalNext,...action}=step;
     await perform(service,ws,tab,{documentId:view.documentId,controlGeneration:view.controlGeneration,
       actions:[{...action,ref:element.ref}]},op,{finalize:false,probe});
     if(['cancelled','failed','outcome_unknown'].includes(receipt.state)) return;
+  }
+  if(pages.length) {
+    check();
+    receipt.totalSteps=op.totalSteps=receipt.completedSteps;
+    tab.actionObservation={operationId:receipt.operationId,generation:params.controlGeneration,
+      documentId:sourceDocument,payload:{pages,stopReason:stopReason ?? (pages.length>1?'max_pages':'extracted')}};
   }
   receipt.state='completed';
   receipt.phase='completed';

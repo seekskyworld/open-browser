@@ -19,7 +19,7 @@ test('Skill retries an undelivered request once and exposes lost replies after s
   delete process.env.OPEN_BROWSER_CLIENT_TOKEN_FILE;
   // This fixture supplies its own start callback and tests opt-out separately.
   delete process.env.OPEN_BROWSER_AUTOSTART;
-  const { socketPath, tokenPath } = await import('./paths.mjs');
+  const { socketPath, tokenPath, pidPath, wakeExisting, serviceEngineIdentity } = await import('./paths.mjs');
   const calls = [];
   let behavior = 'ready';
   let warming = 0;
@@ -27,6 +27,11 @@ test('Skill retries an undelivered request once and exposes lost replies after s
     let body = '';
     for await (const chunk of req) body += chunk;
     const wire = JSON.parse(body);
+    if (wire.method === 'desktop.open') {
+      assert.equal(req.headers.authorization, 'Bearer fixture');
+      calls.push(wire.method);
+      return res.end(JSON.stringify({result:behavior === 'ready'}));
+    }
     const {method} = resolveTool(wire.method,wire.params);
     calls.push(method);
     if (method === 'capabilities' && behavior === 'hang') return;
@@ -68,6 +73,22 @@ test('Skill retries an undelivered request once and exposes lost replies after s
   assert.equal(first.code, 0, first.stderr);
   assert.equal(starts, 1);
   assert.equal(calls.filter(method => method === 'createWorkspace').length, 1);
+
+  await writeFile(pidPath, String(process.pid));
+  const signals = t.mock.method(process, 'kill', () => true);
+  assert.equal(await wakeExisting(1000, {show:false}), true);
+  assert.deepEqual(signals.mock.calls.map(c => c.arguments[1]), [0]);
+  const probe = () => wakeExisting(1000, {show:false, requireCurrent:true});
+  await assert.rejects(probe(), {code:'engine_restart_required'});
+  await writeFile(pidPath+'.engine', await serviceEngineIdentity(process.pid));
+  assert.equal(await probe(), true);
+  assert.ok(!calls.includes('desktop.open'));
+  assert.equal(await wakeExisting(), true);
+  behavior = 'failed';
+  await assert.rejects(wakeExisting(), {code:'desktop_open_failed'});
+  assert.equal(calls.filter(method => method === 'desktop.open').length, 2);
+  assert.ok(signals.mock.calls.every(c => c.arguments[1] === 0));
+  signals.mock.restore();
 
   for (const [mode, args] of [['disconnect', ['createWorkspace']], ['truncate', ['--json', 'open']]]) {
     behavior = mode;

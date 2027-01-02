@@ -58,6 +58,8 @@ test('local tasks follow cross-site navigation and redirects without broadening 
   const redirected=await api.open({workspaceId:free.workspaceId,url:origin+'/redirect'});
   const landed=await api.observe(redirected);
   assert.match(landed.text,/landed/);
+  const article=await api.observe({...redirected,extract:{mode:'article'}});
+  assert.deepEqual(article.data.rows,[['/landed']]);
   await api.act({...redirected,documentId:landed.documentId,controlGeneration:landed.controlGeneration,
     operationId:'verify-cross-site',actions:[{kind:'click',ref:landed.elements[0].ref}],waitMs:3000});
   assert.match((await api.observe(redirected)).text,/123/);

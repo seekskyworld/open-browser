@@ -144,6 +144,7 @@ export default {
   "Preview which pages will stay open and which will close. Pass previewId to finishWorkspace to require this plan.": "预览任务结束时会保留和关闭哪些页面。将 previewId 传给 finishWorkspace 即可按该计划交付。",
   "For a known target use locator or name directly. Otherwise use brief for ranked controls, areas and alerts. Pass area to inspect a named group, expand for geometry, options, background or a masked screenshot, or cursor to continue.": "已知目标直接用 locator 或 name。探索页面时用 brief 查看优先控件、区域和提示。传 area 展开命名区域，传 expand 查看位置、选项、只读背景或脱敏截图，用 cursor 翻页。",
   "Respond once to a pending JavaScript dialog in the controlled page.": "对受控页面中待处理的 JavaScript 对话框回应一次。",
+  "Export the current workflow result using its act operationId. CSV starts each row with the page number.": "使用 act 的 operationId 导出当前工作流的结果。CSV 每行的第一列为页码。",
   "Prepare a reusable upload for this task and origin from a task outputId or generated base64 data and name. Never pass a local path.": "用任务输出 outputId 或生成的文件名和 base64 数据，为本任务和目标站点准备可复用文件。不可传本机路径。",
   "List reusable files for this task and their destination origins.": "列出本任务可复用的文件与目标站点。",
   "List task downloads. Wait for kept and outputId before reading an automatic delivery or finishing.": "列出任务下载。等到 kept 状态和 outputId 后再读取自动交付文件或结束任务。",

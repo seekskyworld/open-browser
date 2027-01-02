@@ -7,14 +7,15 @@ import { AccessRegistry } from './access-registry.mjs';
 import http from 'node:http';
 import net from 'node:net';
 import { createInterface } from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { chmod, lstat, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { agentMethods } from './api-contract.mjs';
 import { BrowserService } from './engine-service.mjs';
 import { desktopWorkspaces, workspaceSyncView } from './workspace-state.mjs';
 import { autoInstallSkillLinks } from './skill-links.mjs';
-import { socketPath, stateDir, tokenPath, adminTokenPath, pidPath, serviceEngineIdentity } from './paths.mjs';
+import { wakeExisting, socketPath, stateDir, tokenPath, adminTokenPath, pidPath, serviceEngineIdentity } from './paths.mjs';
 import { errorEnvelope } from './error-envelope.mjs';
 import { createNativeCdpAdapter } from './native-cdp-adapter.mjs';
 import { createNativeBrowserSurface, launchNativeBrowser } from './native-browser-host.mjs';
@@ -65,6 +66,18 @@ function errorCode(error) {
     ? error.code : 'operation_failed';
 }
 
+// --no-startup-window also suppresses Chromium session restore. Preserve
+// ordinary and managed tabs when the profile has a session to recover.
+async function hasSavedWindows() {
+  for (const name of ['Sessions','Sessions_Encrypted']) {
+    try {
+      const files = await readdir(path.join(persistentProfile,'Default',name));
+      if (files.some(file => file.startsWith('Session_'))) return true;
+    } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
+  return false;
+}
+
 export async function startApplication({ headless = false, mode = 'service', onShow, onBar,
   launchServiceBrowser, readOnlyObserver, chromiumNetLog } = {}) {
   if (!['web', 'native', 'service', 'chromium'].includes(mode)) throw new Error('invalid_mode');
@@ -82,7 +95,13 @@ export async function startApplication({ headless = false, mode = 'service', onS
   let pidWritten = false;
 
   async function openControlWindow() {
-    if (shell) return shell.show();
+    if (shell) {
+      try { return await shell.show(); }
+      catch (error) {
+        console.error('[desktop.open]', errorCode(error));
+        throw error;
+      }
+    }
     if (mode === 'native') { onShow?.(); return; }
     if (mode !== 'web') throw Object.assign(new Error('desktop_unavailable'), { code: 'desktop_unavailable' });
     if (showing) return showing;
@@ -177,13 +196,15 @@ export async function startApplication({ headless = false, mode = 'service', onS
     const restoreSession = mode === 'chromium' && (resumeManaged ||
       !!registry.db.prepare('SELECT 1 FROM resumable_tabs WHERE expires>? LIMIT 1').get(Date.now()));
     if (mode === 'chromium') await preparePersistentProfile(persistentProfile);
+    const quiet = mode === 'chromium' && !headless && process.platform === 'darwin' &&
+      process.env.OPEN_BROWSER_BACKGROUND_START === '1' && !(restoreSession && await hasSavedWindows());
     nativeHost = await launchNativeBrowser({
       executablePath: mode === 'chromium' ? await persistentEngineExecutable() : undefined,
       userDataDir: mode === 'chromium' ? persistentProfile : undefined,
       headless: mode === 'native' || headless,
       args: mode === 'chromium' ? [...persistentExtensionArgs, '--window-size=1240,860',
         ...(chromiumNetLog ? ['--log-net-log=' + chromiumNetLog, '--net-log-capture-mode=Default'] : []),
-        ...(restoreSession ? ['--restore-last-session'] : []),
+        ...(quiet ? ['--no-startup-window'] : restoreSession ? ['--restore-last-session'] : []),
         ...(process.platform === 'linux' ? ['--class=open-browser', '--name=open-browser'] : [])] : [],
     });
     const surface = await createNativeBrowserSurface(nativeHost);
@@ -261,7 +282,15 @@ export async function startApplication({ headless = false, mode = 'service', onS
     pidWritten = true;
     ready = true;
     shell?.start(hostCall, onBar, () => desktopWorkspaces(engine.workspaces, workspaceSyncView));
-    browser.once('disconnected', () => { void close(); });
+    let disconnected = false;
+    nativeHost.process?.once('exit', (exitCode, signal) => {
+      if (disconnected || !closing) console.error('[browser.exit]', JSON.stringify({exitCode,signal}));
+    });
+    browser.once('disconnected', () => {
+      disconnected = !closing;
+      if (disconnected) console.error('[browser.disconnected]');
+      void close();
+    });
     return { close, closed, openControlWindow, studio, page, hostCall, sharedContext,
       clickBar: frame => shell?.clickBar(frame, hostCall) };
   } catch (error) {
@@ -272,15 +301,40 @@ export async function startApplication({ headless = false, mode = 'service', onS
 
 async function main() {
   let active;
-  process.on('SIGUSR2', () => { void active?.openControlWindow().catch(() => {}); });
+  let pendingShow = false;
+  process.on('SIGUSR2', () => {
+    if (!active) pendingShow = true;
+    else void active.openControlWindow().catch(error => console.error('[SIGUSR2]', errorCode(error)));
+  });
   const native = process.argv.includes('--native-host');
   const desktopBar = !native && process.argv.includes('--chromium') && process.argv.includes('--desktop-bar');
+  // A newly launched bundle may share the profile with a source owner.
+  const foreground = desktopBar && !process.argv.includes('--headless') && process.env.OPEN_BROWSER_BACKGROUND_START !== '1';
+  if (desktopBar && await wakeExisting(1000, {show:foreground})) return;
   const send = frame => process.stdout.write(JSON.stringify(frame) + '\n');
-  const app = await startApplication({ headless: process.argv.includes('--headless'),
-    mode: native ? 'native' : process.argv.includes('--chromium') ? 'chromium' : 'service',
-    onBar: desktopBar ? bar => send({ event: 'desktop.bar', bar, locale }) : undefined,
-    onShow: () => send({ event: 'desktop.open' }) });
+  let app;
+  try {
+    app = await startApplication({ headless: process.argv.includes('--headless'),
+      mode: native ? 'native' : process.argv.includes('--chromium') ? 'chromium' : 'service',
+      onBar: desktopBar ? bar => send({ event: 'desktop.bar', bar, locale }) : undefined,
+      onShow: () => send({ event: 'desktop.open' }) });
+  } catch (error) {
+    // A concurrent desktop can bind the socket before publishing its PID.
+    // Wait for that owner. Never replay an unacknowledged desktop.open.
+    if (!desktopBar || process.platform !== 'darwin' || error.code !== 'EADDRINUSE') throw error;
+    for (const ms of [100,200,400,800,1500,2000]) {
+      await delay(ms);
+      if (await wakeExisting(500, {show:foreground, requireCurrent:true})) return;
+    }
+    throw error;
+  }
   active = app;
+  if (pendingShow || (foreground && !app.sharedContext.pages().length)) {
+    await app.openControlWindow().catch(error => {
+      console.error('[desktop.start]', errorCode(error));
+      if (desktopBar) send({event:'desktop.open.failed'});
+    });
+  }
   for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => { void app.close(); });
   if (native || desktopBar) {
     const channel = createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -289,6 +343,8 @@ async function main() {
         try {
           if (Buffer.byteLength(line) > 4096) return;
           const frame = JSON.parse(line);
+          if (frame?.event === 'desktop.open')
+            await app.openControlWindow().catch(() => send({event:'desktop.open.failed'}));
           if (frame?.event === 'desktop.bar.click') await app.clickBar(frame);
         } catch { /* An obsolete click has no effect on control ownership. */ }
         return;

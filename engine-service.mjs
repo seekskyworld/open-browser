@@ -13,7 +13,7 @@ import { createNativeCdpAdapter, installNativeNetworkPolicy } from './native-cdp
 import { profileId as serviceProfileId } from './paths.mjs';
 import { WorkspaceDownloads } from './downloads.mjs';
 import { WorkspaceScheduler } from './scheduler.mjs';
-import { comparisonText, readDocumentSummary } from './page-observation.mjs';
+import { comparisonText, readDocumentSummary, validExtraction } from './page-observation.mjs';
 import { blockedRequests, recordBlocked, canNavigate, rememberBlock } from './network-policy.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -57,7 +57,7 @@ function observationMatch(ws, match) {
 
 // The renderer receives only the overlap length. Locate complete secrets on
 // the service side, then redact their intersection with the returned slice.
-function observationText(ws,text,window) {
+function observationText(ws,text,window,extracted=false) {
   if(!window) return redact(ws,text);
   const {padded,skip,length}=window;
   const hidden=new Uint8Array(length);
@@ -74,7 +74,7 @@ function observationText(ws,text,window) {
     if(!hidden[i]) clean+=text[i];
     else if(!i || !hidden[i-1]) clean+='[redacted]';
   }
-  return redactSensitiveText(clean);
+  return redactSensitiveText(clean, [], {extracted});
 }
 
 export function pdfUrl(value) {
@@ -307,6 +307,19 @@ export class BrowserService {
     if (!statusQueries.has(method)) ws.lastActiveAt = Date.now();
     switch (method) {
       case 'getWorkspace': return workspaceView(ws, true);
+      case 'exportDataset': return this.enqueue(ws,async()=>{
+        const tab=this.tab(ws,params.pageId);
+        const op=ws.operations.get(params.operationId);
+        const check=()=>{
+          if(!op || op.pageId!==tab.id || op.receipt.state!=='completed' ||
+             !this.receiptView(ws,op).pages || ws.pages.get(tab.id)!==tab) fail('stale_observation');
+        };
+        check();
+        const pages=this.receiptView(ws,op).pages;
+        const rows=pages.flatMap((page,i)=>page.rows.map(row=>[i+1,...row]));
+        const output=await this.publishDataset(ws,params.format,pages,rows,check);
+        return {output,rowCount:rows.length,truncated:pages.some(p=>p.truncated)};
+      },{kind:'exportDataset',pageId:params.pageId});
       case 'moveTabToWorkspace': return moveTab(this, ws, params.tabId);
       case 'offerCurrentTab': return offerTab(this, ws, params);
       case 'adoptCurrentTab': return adoptTab(this, ws, params);
@@ -651,7 +664,7 @@ export class BrowserService {
     } catch (error) {
       // A takeover can happen while the first page is being opened. The
       // workspace and any opened tab then belong to the person taking control.
-      if (ws.mode === 'agent' && !ws.finishing) await closeWorkspace(this, ws, 'open_failed').catch(() => {});
+      if (ws.mode === 'agent' && !hasPageTakeover(ws) && !ws.finishing) await closeWorkspace(this, ws, 'open_failed').catch(() => {});
       throw error;
     }
   }
@@ -712,7 +725,7 @@ export class BrowserService {
     if (!this.groupTab) return;
     const {generation, mode} = pageControl(ws, tab);
     try { await this.groupTab(tab.page, ws.id, ws.name, mode, ws.agentName, tab.id, generation, !!ws.singleTab, workspaceControl(ws).mode); }
-    catch { fail('sync_pending'); }
+    catch (cause) { throw Object.assign(new ServiceError('sync_pending'), {cause}); }
     if (ws.pages.get(tab.id) === tab && pageControl(ws, tab).generation === generation) {
       tab.syncedGeneration = generation;
       tab.syncRevision = (tab.syncRevision || 0) + 1;
@@ -1069,6 +1082,7 @@ export class BrowserService {
   }
 
   async open(ws, url, job, popup, human = false, restored) {
+    const generation = ws.generation;
     await this.ensureNativeAdapter();
     if (!this.nativeAdapter) fail('native_cdp_required');
     // Discover the native control plane when the first page is opened. A
@@ -1091,6 +1105,17 @@ export class BrowserService {
     let targetId;
     let page;
     const started = performance.now();
+    let stage = 'create';
+    const report = (error, recovery) => {
+      const code = error.cause?.code ?? error.code;
+      console.error('[workspace.open]', JSON.stringify({
+        workspaceId:ws.id, stage, elapsedMs:Math.round(performance.now()-started),
+        code:Number.isInteger(code) ? 'cdp_' + code :
+          /^(workspace_under_user_control|stale_control|extension_worker_timeout|extension_unavailable|sync_pending|navigation_failed|navigation_timeout|origin_denied|target_closed|target_unavailable|timeout|background_page_unavailable|workspace_closed)$/.test(code)
+            ? code : 'operation_failed',
+        recovery,
+      }));
+    };
     try {
       const create = async () => {
         const target = await protocol.send('Target.createTarget', {
@@ -1113,13 +1138,14 @@ export class BrowserService {
       if (process.env.OPEN_BROWSER_STARTUP_TRACE === '1')
         console.error('[startup]', process.arch, 'background', Math.round(performance.now()-started), 'ms');
     } catch (error) {
-      if (process.env.OPEN_BROWSER_STARTUP_TRACE === '1')
-        console.error('[startup]', process.arch, targetId ? 'attach' : 'create', error.code || error.name, Math.round(performance.now()-started), 'ms');
-      if (targetId) await protocol.send('Target.closeTarget', { targetId }).catch(() => {});
+      if (targetId) stage = 'bind';
+      report(error, targetId ? await protocol.send('Target.closeTarget', {targetId})
+        .then(r => r?.success === false ? 'close_failed' : 'closed', () => 'close_failed') : 'no_target');
       fail('background_page_unavailable');
     }
     // The extension can request takeover before the first navigation completes.
     // At this point the open operation does not yet have a page-specific lane.
+    stage = 'bind';
     const opening = Promise.withResolvers();
     try {
       let networkRelease, networkSession;
@@ -1205,7 +1231,11 @@ export class BrowserService {
       }
       if (job) job.pageId = tab.id;
       this.notify(ws);
-      if (this.sharedContext) await this.syncTab(ws, tab);
+      if (this.sharedContext) {
+        stage = 'sync';
+        await this.syncTab(ws, tab);
+      }
+      stage = 'guard';
       // Register the tab with the extension before attaching the fallback
       // capture layer so its debugger state is established first.
       if (pageControl(ws, tab).mode === 'agent') await this.setInputGuard?.(ws, tab, true);
@@ -1221,8 +1251,13 @@ export class BrowserService {
       try {
         popup?.check();
         if (!this.nativeAdapter?.navigate || !tab.targetId) fail('native_cdp_required');
-        if (job) this.checkSearchRetry(ws.owner, url);
+        if (job) {
+          // A takeover may arrive while waking the extension or installing the guard.
+          this.requireControl(ws, generation, tab);
+          this.checkSearchRetry(ws.owner, url);
+        }
         if (popup) tab.initialPopup = {opener:popup.opener, marker};
+        stage = 'navigate';
         const result = await this.nativeAdapter.navigate(tab, url, {
           timeoutMs:15000, allowedOrigins:[...ws.origins], freeNavigation:ws.freeNavigation, popup:!!popup,
         });
@@ -1263,7 +1298,13 @@ export class BrowserService {
           await this.setInputGuard?.(ws,tab,false).catch(()=>{});
           tab.unregister();
         }
-      } else await protocol.send('Target.closeTarget', { targetId }).catch(() => {});
+        report(error, 'preserved');
+      } else {
+        const tab = [...ws.pages.values()].find(item => item.page === page);
+        const humanOwned = tab && pageControl(ws, tab).mode !== 'agent';
+        report(error, humanOwned ? 'preserved' : await protocol.send('Target.closeTarget', {targetId})
+          .then(r => r?.success === false ? 'close_failed' : 'closed', () => 'close_failed'));
+      }
       if (error.code === 'navigation_timeout') fail('navigation_failed');
       if (error.code) throw error;
       fail('navigation_failed');
@@ -1358,7 +1399,15 @@ export class BrowserService {
       text: observationText(ws, result.text, result.textWindowInfo) };
   }
 
+  async publishDataset(ws,format,records,rows,check) {
+    const output=await this.outputs.publishDataset(ws.id,format,records,rows,check);
+    this.store.remember(ws.owner,ws.id,'output',output.id);
+    return output;
+  }
+
   async inspectPage(ws,tab,params,readOnly) {
+    // Extraction can include form values that read-only observers cannot normally see.
+    if(readOnly && params.extract) fail('forbidden');
     const view=await this.observe(ws,tab,params,readOnly);
     if (!params.expand?.includes('screenshot')) return view;
     // Capture on the same page lane. Never cache pixels on tab.lastObservation,
@@ -1436,6 +1485,9 @@ export class BrowserService {
   }
 
   async observe(ws, tab, params = {}, readOnly = false, probe) {
+    const {extract}=params;
+    if(extract!==undefined && (!validExtraction(extract) ||
+        Object.keys(params).some(k=>!['workspaceId','pageId','extract'].includes(k)))) fail('invalid_params');
     const request=this.observationRequest(tab,ws,params,readOnly);
     const {includeFrames,frameControls,...options}=request;
     options.padding=Math.max(0,...Array.from(ws.credentials.values(),v=>v.length-1));
@@ -1448,6 +1500,16 @@ export class BrowserService {
           (frameControls && tab.frameRevision!==frameRevision)) fail('stale_observation');
     };
     const origins = documentOrigins(ws, tab);
+    if(extract) {
+      const data=await this.readOnlyObserver(tab,origins,{extract,padding:options.padding});
+      check();
+      data.rows=data.rows.map(row=>row.map(window=>{
+        const {padded,skip,length}=window;
+        return observationText(ws,padded.slice(skip,skip+length),window,true);
+      }));
+      return {workspaceId:ws.id,pageId:tab.id,observationId:randomUUID(),documentId,controlGeneration,
+        elements:[],text:'',blockedRequests:blockedRequests(tab.page),truncated:data.truncated,data};
+    }
     const actor = this.actors.getStore();
     // Previewing a page must not replace the live controller's frame bindings.
     const frameResult = (frameControls || includeFrames)

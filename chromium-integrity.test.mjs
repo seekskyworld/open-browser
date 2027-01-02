@@ -1,11 +1,27 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {spawnSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
 import {appendFile,mkdir,mkdtemp,realpath,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {checkEngine} from './runtime.mjs';
 import {patches} from './engine-patches.mjs';
 import {chromiumBuild,chromiumVersion} from './chromium-metadata.mjs';
+
+test('browser:install reaches the Chromium builder and reports a missing checkout',async t=>{
+  const dir = await mkdtemp(path.join(tmpdir(),'ob-install-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const missing = path.join(dir,'missing-checkout');
+  const result = spawnSync(process.execPath,[fileURLToPath(new URL('./runtime.mjs',import.meta.url))],{
+    env:{...process.env,CHROMIUM_SRC:missing},encoding:'utf8',timeout:15000,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status,1,result.stderr);
+  assert.match(result.stderr,/ENOENT/);
+  assert.match(result.stderr,/missing-checkout/);
+  assert.doesNotMatch(result.stderr,/unsettled top-level await/);
+});
 
 function header(platform,arch) {
   const bytes = Buffer.alloc(256);

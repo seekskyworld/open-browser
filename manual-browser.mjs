@@ -19,8 +19,10 @@ export async function manualBrowserArgs(root) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  if (process.platform !== 'darwin' || !isDevelopmentBuild || process.argv.length !== 2)
-    throw new Error('Manual browsing requires the macOS Dev launcher');
+  const args = process.argv.slice(2);
+  const manual = args.length === 1 && args[0] === '--manual';
+  if (process.platform !== 'darwin' || !(manual || (isDevelopmentBuild && !args.length)))
+    throw new Error('Manual browsing requires an explicit macOS manual launch');
   const executable = await persistentEngineExecutable();
   const browser = spawn(executable, await manualBrowserArgs(stateDir), {stdio:'ignore', detached:true});
   await once(browser, 'spawn');

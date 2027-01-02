@@ -120,6 +120,10 @@ test('temporary CDP sessions detach without closing the page session', async () 
 
 test('NativeBrowserContext initialize tolerates a deferred restored tab whose Page.enable times out', async () => {
   const connection = new EventEmitter();
+  connection.send = async method => {
+    assert.equal(method, 'Target.getBrowserContexts');
+    return {defaultBrowserContextId:'default'};
+  };
   const makePage = (targetId, url, failPageEnable) => {
     const page = new EventEmitter();
     page.targetId = targetId;
@@ -135,6 +139,7 @@ test('NativeBrowserContext initialize tolerates a deferred restored tab whose Pa
     return page;
   };
   const pages = new Map([
+    ['private', makePage('private', 'https://private.invalid/', false)],
     ['lazy-popup', makePage('lazy-popup', 'chrome-extension://id/popup.html#tab-1', true)],
     ['live-tab', makePage('live-tab', 'http://127.0.0.1:1234/resume', false)],
   ]);
@@ -142,8 +147,9 @@ test('NativeBrowserContext initialize tolerates a deferred restored tab whose Pa
     connection,
     targets: {
       listAllTargets: async () => [
-        {targetId: 'lazy-popup', type: 'page', url: 'chrome-extension://id/popup.html#tab-1'},
-        {targetId: 'live-tab', type: 'page', url: 'http://127.0.0.1:1234/resume'},
+        {browserContextId:'private',targetId:'private',type:'page'},
+        {browserContextId:'default',targetId: 'lazy-popup', type: 'page', url: 'chrome-extension://id/popup.html#tab-1'},
+        {browserContextId:'default',targetId: 'live-tab', type: 'page', url: 'http://127.0.0.1:1234/resume'},
       ],
       attach: async targetId => pages.get(targetId),
     },
@@ -265,4 +271,35 @@ test('restored profiles cannot claim the active profile console by registering f
     assert.deepEqual(attached,['active']);
     assert.equal(context.targetBrowserContextId,'active');
   } finally { await context.close(); }
+});
+
+test('Mac persistent startup retries the same handshake twice without spawning a second browser',
+  {skip:process.platform !== 'darwin'}, async t=>{
+  const {DirectCdpConnection} = await import('./direct-cdp.mjs');
+  const {mkdtemp,rm} = await import('node:fs/promises');
+  const {tmpdir} = await import('node:os');
+  const {join} = await import('node:path');
+  const userDataDir = await mkdtemp(join(tmpdir(),'ob-handshake-'));
+  t.after(()=>rm(userDataDir,{recursive:true,force:true}));
+  const connect = DirectCdpConnection.prototype.connect;
+  const endpoints = [];
+  let fail = 2;
+  t.mock.method(DirectCdpConnection.prototype,'connect',function(options){
+    if (!this.connected) {
+      endpoints.push(this.endpoint);
+      if (fail-- > 0) throw Error('simulated handshake timeout');
+    }
+    return connect.call(this,options);
+  });
+  const host = await launchNativeBrowser({userDataDir});
+  try {
+    assert.equal(endpoints.length,3);
+    assert.ok(endpoints[0]);
+    assert.equal(new Set(endpoints).size,1);
+  } finally { await host.close(); }
+  endpoints.length = 0;
+  fail = 10;
+  await assert.rejects(launchNativeBrowser({userDataDir}),/simulated handshake timeout/);
+  assert.equal(endpoints.length,3);
+  assert.equal(new Set(endpoints).size,1);
 });

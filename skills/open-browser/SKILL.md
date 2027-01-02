@@ -19,3 +19,5 @@ Use page → captureVisual for screenshots or recordVisual to record the target 
 Use credentialRef for passwords. Hand off once for personal verification. On takeover await manual return.
 
 [Examples, tabs, keys and files](references/operations.en.md) · [Recovery](references/recovery.en.md)
+
+Call `observe` with the page handle and `extract:{"mode":"table"}`. You can also use `list`, `article` or `form`. Use `scope:"background"` to read behind a dialog. To resume, combine `data.next` with the original mode, scope and index. For batches, use `act` with workflow version 2. Check `pages` and `stopReason`, then call `files` with `exportDataset` before the receipt expires.

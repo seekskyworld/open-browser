@@ -8,6 +8,8 @@ The bundled engine is built from patched Chromium source at 161.0.8217.0 (r17708
 - **Windows x64.** Extract the entire `open-browser-win32-x64.zip` archive and run `open-browser.cmd`. To create a desktop shortcut, run `powershell -NoProfile -ExecutionPolicy Bypass -File .\create-shortcut.ps1` in the extracted directory.
 - **Linux x64.** Extract `open-browser-linux-x64.tar.gz` and run `./open-browser` from a graphical desktop session. For a menu entry, run `./node/bin/node install-menu-entry.mjs`. Install the system libraries required by Chromium with the package manager for the target distribution.
 
+On Windows, rerun `create-shortcut.ps1` to update an existing shortcut. The script uses the local .NET Framework C# compiler to build an unsigned `open-browser-launcher.exe` that starts Node without a console window. If compilation fails, the script warns you and creates a minimized Node shortcut, which may briefly show a console. Direct launches via `open-browser.cmd` are unchanged.
+
 On Apple Silicon, use the arm64 package. The Intel build can time out during Chromium startup under Rosetta. If you installed the Intel build on an Apple Silicon Mac, quit it and install the arm64 build without deleting your browser profile.
 
 Both portable packages contain Node, Chromium, the extension and the local service. Recreate the shortcut or menu entry if you move the extracted directory. The portable package includes the Chinese instructions as `README.zh-CN.md`.
