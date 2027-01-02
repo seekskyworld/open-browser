@@ -4,10 +4,8 @@ import { access, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promis
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { engineExecutable } from './runtime.mjs';
-import { buildProfile } from './build-profile.mjs';
-import { patches } from './engine-patches.mjs';
-import { macKeychainArgs, workerUrl } from './native-browser-config.mjs';
+import { engineExecutable, engineIdentityMarker, sourceMacEngineDir } from './runtime.mjs';
+import { macKeychainArgs, workerUrl, persistentEngineExecutable } from './native-browser-config.mjs';
 import { chromiumPrivacyArgs } from './privacy-config.mjs';
 import { devtoolsEndpoint, DirectCdpConnection } from './direct-cdp.mjs';
 import { NativeTargetManager } from './native-cdp-driver.mjs';
@@ -85,12 +83,12 @@ async function startBrowser({ executablePath, userDataDir, headless = true, args
     if (ms <= 0) throw Object.assign(new Error('Browser startup timed out'), {code:'browser_start_timeout'});
     return ms;
   };
-  const executable = executablePath || await engineExecutable();
+  const executable = executablePath || await (sourceMacEngineDir ? persistentEngineExecutable() : engineExecutable());
   const ownedProfile = !userDataDir;
   const profile = userDataDir || await mkdtemp(path.join(os.tmpdir(), 'open-browser-native-profile-'));
   const portFile = path.join(profile, 'DevToolsActivePort');
   const stamp = portFile + '.open-browser';
-  const identity = async () => JSON.stringify([patches(process.platform,buildProfile).marker,
+  const identity = async () => JSON.stringify([await engineIdentityMarker(),
     process.arch, executable, await readFile(portFile,'utf8')]);
   let child;
   let connection;
@@ -158,9 +156,27 @@ async function startBrowser({ executablePath, userDataDir, headless = true, args
       child.stderr.on('data', chunk => { stderr = (stderr + String(chunk)).slice(-4096); });
       await waitForPortFile(portFile, remaining(), startup.signal);
       report('port');
-      connection = new DirectCdpConnection({ endpoint: await devtoolsEndpoint({portFile, browser:true}), timeoutMs: commandTimeout });
-      connection.on('error', () => {});
-      await connection.connect({timeoutMs:remaining()});
+      // A fresh Mac desktop can publish the port before the WebSocket is
+      // ready. Retry only this handshake, never relaunch the user's browser.
+      const retries = !ownedProfile && process.platform === 'darwin' ? 2 : 0;
+      for (let attempt = 0; ; attempt++) {
+        startup.signal.throwIfAborted();
+        const endpoint = await devtoolsEndpoint({portFile, browser:true});
+        connection = new DirectCdpConnection({endpoint, timeoutMs:commandTimeout});
+        connection.on('error', () => {});
+        try {
+          const budget = remaining();
+          await connection.connect({timeoutMs:attempt < retries ? Math.min(2000,budget) : budget});
+          break;
+        } catch (error) {
+          startup.signal.throwIfAborted();
+          if (attempt >= retries || remaining() <= 100 * (attempt+1)) throw error;
+          await connection.close().catch(() => {});
+          report('retry-handshake');
+          try { await delay(100 * (attempt+1), undefined, {signal:startup.signal}); }
+          catch { startup.signal.throwIfAborted(); }
+        }
+      }
       report('handshake');
       if (!ownedProfile) {
         const pending = stamp+'.'+process.pid;
@@ -253,7 +269,8 @@ export class NativeBrowserContext extends EventEmitter {
     // unrelated profile extension workers first. Keep the native surface's
     // ordering aligned with the browser facade so callers that select the
     // primary worker receive Open Browser's bridge worker.
-    return [...this._workers.values()].sort((left, right) => {
+    return [...this._workers.values()].filter(w => !w.nativePage.closed &&
+      w.nativePage.targetInfo.browserContextId === this.targetBrowserContextId).sort((left, right) => {
       const leftPrimary = left.url() === workerUrl ? 0 : 1;
       const rightPrimary = right.url() === workerUrl ? 0 : 1;
       return leftPrimary - rightPrimary;
@@ -350,6 +367,23 @@ export class NativeBrowserContext extends EventEmitter {
     finally { if (this._workerPromises.get(targetId) === promise) this._workerPromises.delete(targetId); }
   }
 
+  // A stopped MV3 worker can disappear from getTargets while its old
+  // debugger session still appears live. Reconcile before dispatching work.
+  async refreshExtensionWorker() {
+    const {targetInfos} = await this.host.connection.send('Target.getTargets', {}, {timeoutMs:750});
+    const info = targetInfos.find(t => t.type === 'service_worker' && t.url === workerUrl &&
+      t.browserContextId === this.targetBrowserContextId);
+    for (const [id, host] of this._workers) {
+      if (host.url() === workerUrl && (id !== info?.targetId || host.nativePage.closed))
+        this._workers.delete(id);
+    }
+    if (!info) return;
+    const previous = this._workers.get(info.targetId);
+    const host = await this.#worker(info.targetId, info);
+    if (previous !== host) this.emit('serviceworker', host);
+    return host;
+  }
+
   async #handleEvent(event = {}) {
     const method = event.method;
     const params = event.params || {};
@@ -358,8 +392,11 @@ export class NativeBrowserContext extends EventEmitter {
     // includes the owning browserContextId on incognito targets. Filter the
     // event before attaching so one context cannot claim another context's
     // popup or service worker.
-    if ((method === 'Target.targetCreated') && targetInfo && this.targetBrowserContextId &&
-        targetInfo.browserContextId !== this.targetBrowserContextId) return;
+    if (method === 'Target.targetCreated' && targetInfo &&
+        targetInfo.browserContextId !== this.targetBrowserContextId) {
+      if (!this.isDefault || !targetInfo.browserContextId ||
+          targetInfo.browserContextId !== await this.refreshDefaultContext()) return;
+    }
     if (method === 'Target.targetCreated' && targetInfo?.type === 'page') {
       const page = await this.#page(targetInfo.targetId, targetInfo);
       this.emit('page', page);
@@ -374,6 +411,11 @@ export class NativeBrowserContext extends EventEmitter {
       return;
     }
     if (method === 'Target.targetInfoChanged' && params.targetInfo?.targetId) {
+      const worker = this._workers.get(targetInfo.targetId);
+      if (worker && worker.url() !== targetInfo.url) {
+        worker.nativePage.targetInfo = mergeTargetInfo(worker.nativePage.targetInfo, targetInfo);
+        if (worker.url() === workerUrl) this.emit('serviceworker', worker);
+      }
       const page = this._pages.get(params.targetInfo.targetId);
       if (page) {
         page.nativePage.targetInfo = mergeTargetInfo(page.nativePage.targetInfo, params.targetInfo);
@@ -399,6 +441,17 @@ export class NativeBrowserContext extends EventEmitter {
     }
     if (!event.sessionId) return;
     const native = this.host.targets.sessions.get(event.sessionId);
+    // A stopped extension may reuse both target and session IDs. Chromium
+    // signals a new script environment without another targetCreated.
+    if (native?.targetInfo?.type === 'service_worker' && native.targetInfo.url === workerUrl &&
+        native.targetInfo.browserContextId === this.targetBrowserContextId) {
+      if (method === 'Inspector.targetCrashed') this._workers.delete(native.targetId);
+      if (method === 'Inspector.workerScriptLoaded' && !this._workers.has(native.targetId)) {
+        const worker = await this.#worker(native.targetId, native.targetInfo);
+        this.emit('serviceworker', worker);
+      }
+      return;
+    }
     const page = native && this._pages.get(native.targetId);
     if (!page || page.nativePage !== native) return;
     // Forward the raw target event when the host has not already routed it
@@ -470,9 +523,18 @@ export class NativeBrowserContext extends EventEmitter {
     }
   }
 
+  // macOS can unload the last profile without exiting Chromium. Never
+  // infer the replacement default from an arbitrary (possibly private) tab.
+  async refreshDefaultContext(timeoutMs = 2000) {
+    if (this.isDefault) {
+      const {defaultBrowserContextId} = await this.host.connection.send('Target.getBrowserContexts', {}, {timeoutMs});
+      if (defaultBrowserContextId) this.targetBrowserContextId = defaultBrowserContextId;
+    }
+    return this.targetBrowserContextId;
+  }
+
   async initialize() {
-    // The first restored target may belong to a different Chromium profile.
-    // Match the profile Chromium uses for new targets before attaching workers.
+    if (this.isDefault && !this.targetBrowserContextId) await this.refreshDefaultContext();
     const targets = await this.host.targets.listAllTargets();
     if (this.isDefault && !this.targetBrowserContextId) {
       const ids = new Set(targets.map(target => target.browserContextId).filter(Boolean));
@@ -480,7 +542,7 @@ export class NativeBrowserContext extends EventEmitter {
       this.targetBrowserContextId = ids.values().next().value;
     }
     await Promise.allSettled(targets.map(target => {
-      if (this.targetBrowserContextId && target.browserContextId !== this.targetBrowserContextId) return;
+      if (target.browserContextId !== this.targetBrowserContextId) return;
       if (target.type === 'page') return this.#page(target.targetId, target, {deferDomainInit: true});
       if (target.type === 'service_worker') return this.#worker(target.targetId, target);
       return Promise.resolve();
@@ -502,8 +564,10 @@ export class NativeBrowserContext extends EventEmitter {
         await delay(25);
       } while (!page.isClosed() && performance.now() < deadline);
     }
+    if (this.isDefault && info.browserContextId !== this.targetBrowserContextId)
+      await this.refreshDefaultContext();
     if (page.isClosed() || info.targetId !== targetId || info.url !== marker ||
-        (this.targetBrowserContextId && info.browserContextId !== this.targetBrowserContextId))
+        info.browserContextId !== this.targetBrowserContextId)
       throw Object.assign(new Error('Unexpected background target'), {code:'background_page_unavailable'});
     return page;
   }

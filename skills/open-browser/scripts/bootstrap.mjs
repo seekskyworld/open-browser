@@ -21,7 +21,8 @@ async function detached(command, args, options = {}) {
 
 async function startLocalBrowser(root) {
   const {wakeExisting} = await load(root, 'paths.mjs');
-  if (await wakeExisting(1000,true)) return;
+  // A background retry must not raise an already running desktop window.
+  if (await wakeExisting(1000, {show:false, requireCurrent:true})) return;
   // Production Skill launches always use the direct CDP lifecycle.
   const browserEnv = {
     ...process.env,

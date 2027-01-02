@@ -5,11 +5,44 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { chromiumHost, extensionId } from './chromium-host.mjs';
+import { runInNewContext } from 'node:vm';
 import { createNativeBrowserSurface, launchNativeBrowser } from './native-browser-host.mjs';
 import { persistentEngineExecutable, persistentExtensionArgs, preparePersistentProfile, workerUrl } from './native-browser-config.mjs';
 import { launchChromiumShell } from './chromium-shell.mjs';
 import { BrowserService } from './engine-service.mjs';
 import { desktopWorkspaces, extensionWorkspace, workspaceSyncView } from './workspace-state.mjs';
+
+test('a reattached worker waits for the grouping handler and never replays a group', async t => {
+  let waits = 0, detached = 0;
+  const calls = [];
+  const worker = {
+    setTimeout(resolve, ms) {
+      assert.equal(ms, 50);
+      if (++waits === 2) worker.openBrowserGroup = info => calls.push(info.targetId);
+      resolve();
+    }
+  };
+  const shell = await chromiumHost({
+    serviceWorkers: () => [],
+    refreshExtensionWorker: () => ({
+      evaluate: (fn, arg) => runInNewContext('(' + fn.toString() + ')(arg)', Object.assign(worker, {arg})),
+    }),
+    newCDPSession: async () => ({
+      send: async () => ({targetInfo:{targetId:'tab'}}),
+      detach: async () => { detached++; },
+    }),
+  });
+  t.after(() => shell.stop());
+  const group = () => shell.groupTab({}, 'workspace', 'Example', 'agent');
+  await group();
+  assert.equal(waits, 2);
+  assert.deepEqual(calls, ['tab']);
+  delete worker.openBrowserGroup;
+  await assert.rejects(group(), /extension_group_not_ready/);
+  assert.equal(waits, 42);
+  assert.deepEqual(calls, ['tab']);
+  assert.equal(detached, 2);
+});
 
 test('trusted extension sync preserves owner order, activity and page identity without reading page content', () => {
   let urlReads = 0;

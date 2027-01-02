@@ -19,11 +19,12 @@ export const {stateDir, socketPath, tokenPath, pidPath} = pathsForProfile(profil
 export const adminTokenPath = path.join(stateDir, 'open-browser-admin.token');
 
 export async function serviceEngineIdentity(pid) {
-  const {patches} = await import('./engine-patches.mjs');
-  return [pid,process.arch,patches(process.platform,buildProfile).marker].join(' ');
+  const {engineIdentityMarker} = await import('./runtime.mjs');
+  return [pid,process.arch,await engineIdentityMarker()].join(' ');
 }
 
-export async function wakeExisting(timeoutMs = 1000, requireCurrent = false) {
+export async function wakeExisting(timeoutMs = 1000, options = {}) {
+  const {show = true, requireCurrent = false} = typeof options === 'boolean' ? {requireCurrent:options} : options;
   try {
     const {readFile} = await import('node:fs/promises');
     const {connect} = await import('node:net');
@@ -42,10 +43,29 @@ export async function wakeExisting(timeoutMs = 1000, requireCurrent = false) {
       if (saved !== await serviceEngineIdentity(pid))
         throw Object.assign(new Error('Quit the previous Open Browser before switching engines.'),{code:'engine_restart_required'});
     }
-    if (process.platform !== 'win32') process.kill(pid, 'SIGUSR2');
-    return true;
   } catch (error) {
     if (error.code === 'engine_restart_required') throw error;
     return false;
   }
+  if (!show) return true;
+
+  // Once a live owner was found, a failed acknowledgement must never
+  // launch another service or replay a potentially delivered request.
+  const {request} = await import('node:http');
+  const {readFile} = await import('node:fs/promises');
+  const token = (await readFile(tokenPath, 'utf8')).trim();
+  return new Promise((resolve, reject) => {
+    const failure = () => reject(Object.assign(new Error('desktop_open_failed'), {code:'desktop_open_failed'}));
+    const req = request({socketPath, path:'/v1/call', method:'POST', agent:false,
+      signal:AbortSignal.timeout(10000), headers:{authorization:'Bearer ' + token}}, async res => {
+      try {
+        let body = '';
+        for await (const chunk of res) body += chunk;
+        if (res.statusCode === 200 && JSON.parse(body).result === true) resolve(true);
+        else failure();
+      } catch { failure(); }
+    });
+    req.on('error', failure);
+    req.end(JSON.stringify({method:'desktop.open'}));
+  });
 }
