@@ -69,6 +69,7 @@ try {
     await brandWindowsIcons(staged);
     await copyFile(path.join(root, 'desktop/icons/open-browser.ico'), path.join(bundle, 'open-browser.ico'));
     await copyFile(path.join(root, 'desktop/create-shortcut.ps1'), path.join(bundle, 'create-shortcut.ps1'));
+    await copyFile(path.join(root, 'desktop/windows-launcher.cs'), path.join(bundle, 'windows-launcher.cs'));
     await writeFile(path.join(bundle, 'open-browser.cmd'), '@echo off\r\nset "OPEN_BROWSER_NATIVE_CDP=1"\r\nset "OPEN_BROWSER_NATIVE_LIFECYCLE=1"\r\n"%~dp0node\\node.exe" "%~dp0app\\service.mjs" --chromium %*\r\n');
   } else {
     await copyFile(path.join(root, 'desktop/install-menu-entry.mjs'), path.join(bundle, 'install-menu-entry.mjs'));
