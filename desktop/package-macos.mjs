@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { checkMacBundle } from '../runtime.mjs';
 import { t } from '../i18n.mjs';
 
 import { readFile } from 'node:fs/promises';
@@ -25,6 +26,7 @@ const app = path.join(output, appName);
 const baseName = `open-browser-macos-${arch}`;
 const packagePath = kind => path.join(output, `${baseName}.${kind}`);
 
+await checkMacBundle(app,arch,'stable');
 run('/usr/bin/codesign', ['--verify', '--strict', '--deep', app]);
 if (format === 'zip' || format === 'both') {
   const zip = packagePath('zip');

@@ -46,7 +46,7 @@ test('browser-mode unauthorized attachment download is cancelled and surfaced as
   assert.equal(caps.runtime, 'native-cdp');
   assert.equal(caps.packaged, false);
   assert.match(caps.packageVersion, /^\d+\.\d+\.\d+/);
-  const page = await sdk.open({name: 'Browser mode attachment', url: origin + '/'});
+  const page = await sdk.open({name: 'Browser mode attachment', allowedOrigins:[origin], url: origin + '/'});
   const { nextCursor } = await sdk.activity({method:'listEvents', params:{cursorOnly:true, workspaceId:page.workspaceId}});
   const view = await sdk.observe(page);
   const ref = view.elements.find(el => el.name === 'External attachment')?.ref;

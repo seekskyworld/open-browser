@@ -79,7 +79,7 @@ test('Skill retries an undelivered request once and exposes lost replies after s
     assert.equal(starts, 1);
   }
 
-  for (const method of ['captureVisual','prepareUpload','act','finishWorkspace']) {
+  for (const method of ['captureVisual','recordVisual','prepareUpload','act','finishWorkspace']) {
     behavior = 'disconnect';
     calls.length = 0;
     const reply = await call([method], {workspaceId:'w',pageId:'p'});

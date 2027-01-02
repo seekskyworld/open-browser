@@ -15,13 +15,14 @@ export const modes = messageLabels({ agent: "Agent in control", human: "Human in
 
 export const kinds = messageLabels({
   open: "Open page", observe: "Observe page", act: "Page action", canvasSnapshot: "Canvas snapshot",
-  captureVisual: "Screenshot", page_bound: "Tab assigned",
+  captureVisual: "Screenshot", recordVisual: "Record tab", page_bound: "Tab assigned",
   visual_capture: "Screenshot", dispatch: "Dispatch", operation: "Operation", control: "Control",
   action: "Action", dialog: "Dialog", security: "Site verification", download: "Download",
   popup: "Popup", workspace_end: "Workspace ended",
 });
 
 const extensionErrors = messageLabels({
+  profile_not_connected: "This browser profile is not connected to the local service. Open the profile running your agent tasks.",
   host_unavailable: "The local service is disconnected. Start Open Browser and click Refresh.",
   host_timeout: "Open Browser received the request but the service timed out. Check the app and try again.",
   queue_full: "The service is busy. Try again shortly.",

@@ -23,7 +23,7 @@ export async function copyApplication(app) {
   const code = (await readdir(root)).filter(name => name.endsWith('.mjs') && !name.endsWith('.test.mjs'));
   for (const name of [...code, 'package.json', 'package-lock.json'])
     await copyFile(path.join(root, name), path.join(app, name));
-  for (const name of ['browser-extension', 'studio', 'skills'])
+  for (const name of ['browser-extension', 'studio', 'skills', 'desktop/patches'])
     await cp(path.join(root, name), path.join(app, name), { recursive: true, filter: file => !file.endsWith('.test.mjs') });
   const lock = JSON.parse(await readFile(path.join(root, 'package-lock.json'), 'utf8'));
   await cp(path.join(root, 'node_modules'), path.join(app, 'node_modules'), {

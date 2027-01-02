@@ -308,13 +308,28 @@ function hostRequest(method, params) {
       request.dispatchedAt = Date.now();
       waiting(request);
     }
-    else queued.push(request);
+    else {
+      queued.push(request);
+      // Only shorten the queue wait for console reads. Once dispatched the
+      // service keeps its full response budget, even during a cold start.
+      if (method === 'getWorkspace' || method === 'listAgentHistory') {
+        pending.get(id).queueTimer = setTimeout(() => {
+          const index = queued.indexOf(request);
+          if (index < 0) return;
+          queued.splice(index, 1);
+          pending.delete(id);
+          clearTimeout(timer);
+          reject(new Error('profile_not_connected'));
+        }, 3000);
+      }
+    }
   });
 }
 
 globalThis.openBrowserNext = function () {
   if (queued.length) {
     const request = queued.shift();
+    clearTimeout(pending.get(request.id)?.queueTimer);
     request.dispatchedAt = Date.now();
     return request;
   }

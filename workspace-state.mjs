@@ -1,3 +1,4 @@
+import { canNavigate } from './network-policy.mjs';
 import { pageControl, workspaceControl } from './page-control.mjs';
 import { profileId as serviceProfileId } from './paths.mjs';
 import { redactSensitiveText } from './privacy-config.mjs';
@@ -25,10 +26,15 @@ export function googleVerificationOrigin(raw) {
   if (['/sorry', '/sorry/', '/sorry/index'].includes(url.pathname)) return url.origin;
 }
 
+export function documentOrigins(ws, tab) {
+  const current = requirePageOrigin(ws, tab);
+  return ws.origins.has(current) ? [...ws.origins] : [...ws.origins, current];
+}
+
 export function allowedPageOrigin(ws, tab) {
   const url = URL.parse(tab.nativePage?.targetInfo?.url || tab.page.nativePage?.targetInfo?.url || tab.page.url() || tab.lastOrigin);
   if (url && ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password &&
-      ws.origins.has(url.origin)) return url.origin;
+      canNavigate(ws, url.origin)) return url.origin;
   return null;
 }
 

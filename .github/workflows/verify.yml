@@ -3,7 +3,7 @@ on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
 jobs:
-  desktop:
+  source:
     strategy:
       fail-fast: false
       matrix:
@@ -27,24 +27,42 @@ jobs:
       - run: npm ci
       - run: node desktop/verify-version.mjs
       - run: npm run check:i18n
+      - run: node --test chromium-sync.test.mjs chromium-integrity.test.mjs prebuild.test.mjs native-production-path.test.mjs native-browser-features.test.mjs access-registry.test.mjs
+      - if: runner.os == 'macOS'
+        run: xcrun clang -fobjc-arc -framework AppKit -framework CoreGraphics desktop/Launcher.m desktop/OBControlBar.m -o "$RUNNER_TEMP/open-browser-launcher"
+
+  # Never dispatch PR code to a machine with a writable Chromium checkout.
+  desktop:
+    needs: source
+    if: github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [linux-x64, win32-x64, macos, macos-x64]
+    runs-on: [self-hosted, chromium, '${{ matrix.target }}']
+    timeout-minutes: 1440
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.23.5'
+          cache: npm
+      - run: npm ci
       - run: npm run browser:install
       - if: runner.os == 'macOS'
-        name: Use the native runner's isolated development engine
+        name: Use an isolated profile for the patched macOS engine
         run: |
           test "$(node -p process.arch)" = "${{ matrix.target == 'macos-x64' && 'x64' || 'arm64' }}"
-          echo "OPEN_BROWSER_BUILD_PROFILE=dev" >> "$GITHUB_ENV"
+          echo "OPEN_BROWSER_TEST_ENGINE=1" >> "$GITHUB_ENV"
           echo "OPEN_BROWSER_STATE_DIR=$RUNNER_TEMP/ob-ci" >> "$GITHUB_ENV"
           echo "OPEN_BROWSER_AUTO_INSTALL_SKILLS=0" >> "$GITHUB_ENV"
-          node --input-type=module -e 'import {engineExecutable} from "./runtime.mjs"; console.log("OPEN_BROWSER_DEV_CHROMIUM="+await engineExecutable())' >> "$GITHUB_ENV"
       - if: runner.os == 'Linux'
         run: |
           xvfb-run -a env OPEN_BROWSER_HEADED_TESTS=1 npm test
           node benchmarks/network-compat.mjs 1
           node benchmarks/semantic-controls.mjs 1
       - if: runner.os != 'Linux'
-        run: node --test --test-concurrency=1 clients.test.mjs control.test.mjs engine-service.test.mjs
-      - if: runner.os == 'macOS'
-        run: xcrun clang -fobjc-arc -framework AppKit -framework CoreGraphics desktop/Launcher.m desktop/OBControlBar.m -o "$RUNNER_TEMP/open-browser-launcher"
+        run: node --test --test-concurrency=1 clients.test.mjs control.test.mjs engine-service.test.mjs page-recording.test.mjs
       - if: runner.os == 'macOS'
         run: node --test --test-concurrency=1 native-browser-host.test.mjs native-cdp-adapter.test.mjs
       - if: runner.os == 'Windows'

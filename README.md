@@ -26,10 +26,11 @@ open-browser is an open-source desktop browser for agents. It runs locally and s
 
 The desktop controls, extension, CLI, Skill guide and MCP tool descriptions support English and Simplified Chinese. Choose **Language** in the new-tab Agent Console or the local web console. **Follow system** uses the system language and falls back to English. Choosing **English** or **简体中文** switches the open controls immediately and saves the choice for this profile, including future CLI and MCP sessions. Setting `OPEN_BROWSER_LOCALE=en` or `OPEN_BROWSER_LOCALE=zh-CN` at launch overrides the preference for that process. For example, run `OPEN_BROWSER_LOCALE=zh-CN node cli.mjs skill` to read the Chinese guide.
 
-From the repository root, install the dependencies and dedicated Chromium with Node.js 22.23.5 or later. The first engine installation requires internet access.
+For source development, install Node.js 22.23.5 or later and prepare the pinned Chromium checkout, native toolchain and depot_tools as described in the [build guide](Docs/desktop-packages.md). Run these commands in the repository root. Desktop packages already include the patched engine.
 
 ```sh
 npm ci
+export CHROMIUM_SRC=/path/to/chromium/src
 npm run browser:install
 ```
 
@@ -56,7 +57,7 @@ Pages implemented as a pure Canvas need a page-owned `globalThis.__openBrowserCa
 ## Privacy and accounts
 
 - open-browser uses a dedicated profile separate from personal Chrome. Ordinary desktop tabs and workspaces in the same profile can share same-site cookies. Use separate `OPEN_BROWSER_PROFILE` values for separate accounts.
-- The default `strict` configuration reduces Chromium background services. A managed workspace uses the first site's origin by default. Specify `allowedOrigins` for other task sites and `resourceOrigins` for resources such as images or fonts. Ordinary tabs follow Chromium's own network settings.
+- The default `strict` configuration reduces Chromium background services. New local tasks without origin lists can navigate across HTTP(S) sites, including redirects. An assigned tab stays in that tab. Visiting a site does not grant new cross-origin frame, credential or file permissions. Paired clients retain the initial site restriction for their own tasks. Ordinary tabs follow Chromium's own network settings.
 - Site credentials are kept in service memory and scoped to a workspace and origin. Observations redact bound credentials and common token formats. Visible business data may still reach the agent. The client controls what it forwards to its model.
 - The default configuration includes no product telemetry, ad scripts or remote account service. Inspect the running configuration with `echo '{"method":"capabilities"}' | node cli.mjs activity` and use `node benchmarks/privacy-audit.mjs` to inspect a loopback task. Chromium may contact built-in services during startup. [Privacy and open-source audit](Docs/open-browser隐私与开源审计.md)
 
@@ -73,13 +74,13 @@ The optional `open-browser-mcp-http` command binds only to loopback, uses the pr
 
 At service startup and on the first Skill call, open-browser detects existing Skill directories for Codex, Claude Code, Cursor, Windsurf, Gemini CLI, Cline, Roo Code and OpenCode. It creates an `open-browser` relative symlink in each detected directory, preserving user files and unrelated links. Windows uses a directory junction when the account lacks permission to create symbolic links. Skill calls reuse a successful scan for ten minutes. Newly installed agents are discovered on the next service start or the first call after the cache expires. Run `node skill-links.mjs` from the package directory for an immediate scan. Windsurf's standard `~/.codeium/windsurf/skills` directory and its legacy `~/.windsurf/skills` directory are both supported. Set `OPEN_BROWSER_AUTO_INSTALL_SKILLS=0` to disable this behavior. Add agent-specific Skill directories with the `OPEN_BROWSER_AGENT_SKILL_DIRS` path-list variable.
 
-For one explicit URL, an agent can use one `open` call to create a workspace and open the page. This shortcut keeps Chromium's normal page network so cross-origin CSS, scripts, fonts and images render normally. Observation and actions remain bound to the target workspace and origin. Use `createWorkspace` when strict origin isolation is required.
+For one explicit URL, an agent can use one `open` call to create a workspace and open the page. This shortcut keeps Chromium's normal page network so cross-origin CSS, scripts, fonts and images render normally. Observation and actions remain bound to the target workspace and origin. For strict network isolation on new managed pages, use `createWorkspace` with a nonempty `allowedOrigins` list and optional `resourceOrigins` for passive resources.
 
 ```sh
 printf '%s\n' '{"url":"https://example.org","name":"Page check"}' | node cli.mjs open
 ```
 
-Contract v3 has seven tools and 32 operations. Upgrade the SDK, CLI, MCP and service together. Pass `name` to `open` for a new task or `workspaceId` to add a page. Use `workspace` with `getWorkspace` to list tasks or pass an ID for details. Use `act` with observed actions, `observeBefore:true` for a fresh observation, or an origin-bound `workflow`. Reuse the same `operationId` on retries. Under `activity`, `getOperation` includes diagnostics on failure and `listEvents` accepts `cursorOnly:true` for the current cursor.
+Contract v3 has seven tools and 33 operations. Upgrade the SDK, CLI, MCP and service together. Pass `name` to `open` for a new task or `workspaceId` to add a page. Use `workspace` with `getWorkspace` to list tasks or pass an ID for details. Use `act` with observed actions, `observeBefore:true` for a fresh observation, or an origin-bound `workflow`. Reuse the same `operationId` on retries. Under `activity`, `getOperation` includes diagnostics on failure and `listEvents` accepts `cursorOnly:true` for the current cursor.
 
 With a current observation, send the page handle, `documentId`, `controlGeneration`, a unique `operationId`, `actions` and `waitMs:3000` to `act`. Read the receipt immediately. If still queued or running, use `activity` with `getOperation`. Send only `{"describe":"wait"}` or `{"describe":"spatial"}` to `act` for a single action schema, `{"describe":"workflow"}` for the workflow request or `{"describe":"all"}` for every execution form. [See examples](skills/open-browser/references/operations.en.md).
 
@@ -103,6 +104,8 @@ JS
 ```
 
 For known targets use `name` or `locator` directly. To explore, use `api.observe({...page, brief:true})` for ranked controls, alerts and named areas. Pass an area name as `area` to inspect it. Select a control, follow `nextCursor`, or choose details from `overview.expand`. For a dialog, `expand:["geometry","background"]` adds control positions and read-only context. Screenshots are optional.
+
+For a masked screenshot use `page` with `captureVisual`. [recordVisual](skills/open-browser/references/operations.en.md#tab-recording) saves an MP4 with audio from the controlled tab. Set `audio: false` at start for silent video. Visual masking does not redact audio. By default macOS keeps Chromium’s native refresh and background throttling. Recording temporarily prevents idle system sleep. The patched engine temporarily switches the compositor clock during wakeful capture and restores it after the last capture. For compatibility diagnostics only, set `OPEN_BROWSER_BACKGROUND_CAPTURE=1` before a full restart. This opt-in mode selects a bounded timer across the browser and turns off speculative pre-rendering of browser UI. It may affect power use outside capture. Unset it and restart to restore defaults. The system must remain awake.
 
 All clients use the same seven tools. Call `open`, `observe` and `act` directly. For `workspace`, `page`, `files` and `activity`, specify the operation in `method`. Send `{"method":"listDownloads","params":{"workspaceId":"…"}}` to `files` to list downloads or `{"method":"listDownloads","describe":true}` to inspect its schema. A CLI session accepts `{"id":1,"method":"workspace","params":{"method":"getWorkspace"}}`.
 

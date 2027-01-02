@@ -19,7 +19,8 @@
 "Cancelled" = "Cancelled";
 "Unverified" = "Unverified";
 "Transferring" = "Transferring";
-"Human in control" = "Human in control";
 "Hand back to agent" = "Hand back to agent";
 "Collapse control bar" = "Collapse control bar";
 "Expand control bar" = "Expand control bar";
+"Human in control" = "Human in control";
+"Return to agent" = "Return to agent";

@@ -1,18 +1,20 @@
 import manifest from './browser-extension/manifest.json' with {type:'json'};
 import { execFile } from 'node:child_process';
-import { copyFile, link, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { copyFile, link, lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { buildProfile, localDevelopmentBuild, stableSourceBuild } from './build-profile.mjs';
+import { buildProfile, stableSourceBuild } from './build-profile.mjs';
+import {existsSync} from 'node:fs';
 import { stateDir } from './paths.mjs';
-import { chromiumBuild } from './chromium-metadata.mjs';
-import { engineExecutable } from './runtime.mjs';
+import { checkMacBundle, engineExecutable } from './runtime.mjs';
 
 const run = promisify(execFile);
 const extensionDir = fileURLToPath(new URL('./browser-extension', import.meta.url));
 const mac = process.platform === 'darwin';
+const testing = mac && process.env.OPEN_BROWSER_TEST_ENGINE === '1' && !!process.env.OPEN_BROWSER_STATE_DIR &&
+  !existsSync(new URL('./.open-browser-build-profile',import.meta.url));
 const isDevelopmentBuild = buildProfile === 'dev';
 const defaultProfile = path.join(stateDir, mac ? 'open-browser-profile-v2' : 'open-browser-profile');
 export const extensionId = 'ehmdmliolflappfnmopemgojhbiilmpl';
@@ -24,10 +26,14 @@ export const persistentExtensionDir = extensionDir;
 // Keep it separate from the workspace extension and its control permissions.
 // Keep the acknowledged Console at the same unpacked location when switching
 // between the installed Mac app and a source service using its Stable profile.
-const consoleDir = mac && stableSourceBuild
-  ? '/Applications/open-browser.app/Contents/Resources/app/browser-extension/console'
+const installedConsole = '/Applications/open-browser.app/Contents/Resources/app/browser-extension/console';
+const consoleDir = mac && stableSourceBuild && !testing && existsSync(installedConsole)
+  ? installedConsole
   : path.join(extensionDir, 'console');
-export const persistentExtensions = [extensionDir, consoleDir].join(',');
+export const persistentExtensionArgs = [
+  '--load-extension=' + [extensionDir, consoleDir].join(','),
+  '--open-browser-workspace-extension=' + extensionId,
+];
 
 // Publish the keychain choice atomically with a new desktop profile. Switching an
 // existing profile between Chromium's two providers can invalidate its cookies.
@@ -80,7 +86,8 @@ export async function preparePersistentProfile(profileDir = defaultProfile) {
   const staging = await mkdtemp(path.join(stateDir, '.open-browser-profile-v2-'));
   try {
     await seedProfile(staging);
-    await writeFile(path.join(staging, keychainMarker), 'system\n', {flag:'wx', mode:0o600});
+    // An unsigned source engine must never access a real Keychain during isolated tests.
+    if (!testing) await writeFile(path.join(staging, keychainMarker), 'system\n', {flag:'wx', mode:0o600});
     await copyLegacyBookmarks(staging);
     try { await rename(staging, profileDir); }
     catch (error) { if (!['EEXIST','ENOTEMPTY'].includes(error.code)) throw error; }
@@ -104,22 +111,14 @@ async function macPersistentEngine() {
   const here = fileURLToPath(new URL('./', import.meta.url));
   const appCode = path.join('Contents', 'Resources', 'app');
   const bundled = path.normalize(here).endsWith(path.sep + appCode + path.sep);
-  const devEngine = isDevelopmentBuild && !localDevelopmentBuild;
-  const installed = localDevelopmentBuild || stableSourceBuild;
-  const outer = installed ? '/Applications/open-browser.app' : bundled ? path.resolve(here, '../../..') : path.join(here, 'dist', isDevelopmentBuild ? 'open-browser-dev.app' : process.arch === 'x64' ? 'open-browser-x64.app' : 'open-browser.app');
+  if (!bundled && testing)
+    return engineExecutable();
+  const devEngine = isDevelopmentBuild;
+  const outer = bundled ? path.resolve(here, '../../..') : path.join(here, 'dist', isDevelopmentBuild ? 'open-browser-dev.app' : process.arch === 'x64' ? 'open-browser-x64.app' : 'open-browser.app');
   try {
-    const engineDir = await realpath(path.join(outer, appCode, '.open-browser', 'engine'));
-    const build = chromiumBuild();
-    const manifest = JSON.parse(await readFile(path.join(engineDir, build.manifest), 'utf8'));
-    if (manifest.profileVersion !== 2) throw new Error('v2 engine manifest required');
-    const executable = await realpath(path.resolve(engineDir, manifest.executable));
-    const relative = path.relative(engineDir, executable);
-    const appName = devEngine ? 'open-browser-dev.app' : 'open-browser.app';
-    if (relative !== path.join(build.directory, appName, 'Contents/MacOS/open-browser'))
-      throw new Error('invalid branded engine path');
+    const executable = await checkMacBundle(outer);
     const { stderr } = await run('/usr/bin/codesign', ['-dv', '--verbose=2', outer]);
     const team = /^TeamIdentifier=([A-Z0-9]{10})$/m.exec(stderr)?.[1];
-    if (installed && team !== '82T9SX2M8C') throw new Error('Unexpected installed engine publisher');
     if (!team) throw new Error('Developer ID team required');
     const requirement = 'identifier "local.open-browser' + (devEngine ? '-dev' : '') + '.chromium" and anchor apple generic and ' +
       'certificate 1[field.1.2.840.113635.100.6.2.6] exists and ' +

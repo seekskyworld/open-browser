@@ -1,22 +1,17 @@
-import path from 'node:path';
-import { isDevelopmentBuild } from './build-profile.mjs';
-import { extensionId, workerUrl, persistentEngineExecutable, persistentExtensionDir, persistentExtensions, persistentProfile, preparePersistentProfile } from './native-browser-config.mjs';
+import { extensionId, workerUrl, persistentEngineExecutable, persistentExtensionDir, persistentExtensionArgs, persistentProfile, preparePersistentProfile } from './native-browser-config.mjs';
 import { launchNativeBrowser, createNativeBrowserSurface } from './native-browser-host.mjs';
-import { stateDir } from './paths.mjs';
 
 /**
  * Compatibility name retained for embedders that used the desktop shell
  * helper. The implementation is the same native host used by the service.
  */
 export async function launchChromiumShell({profileDir = persistentProfile, headless = false, netLogPath, restoreSession = false} = {}) {
-  const customEngine = isDevelopmentBuild && process.env.OPEN_BROWSER_DEV_CHROMIUM;
-  if (customEngine) profileDir = path.join(stateDir, 'open-browser-dev-profile');
   await preparePersistentProfile(profileDir);
   const host = await launchNativeBrowser({
-    executablePath: customEngine || await persistentEngineExecutable(),
+    executablePath: await persistentEngineExecutable(),
     userDataDir: profileDir,
     headless,
-    args: ['--load-extension=' + persistentExtensions, '--window-size=1240,860',
+    args: [...persistentExtensionArgs, '--window-size=1240,860',
       ...(restoreSession ? ['--restore-last-session'] : []),
       ...(process.platform === 'linux' ? ['--class=open-browser', '--name=open-browser'] : []),
       ...(netLogPath ? ['--log-net-log=' + netLogPath, '--net-log-capture-mode=Default'] : [])],

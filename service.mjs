@@ -14,11 +14,11 @@ import { agentMethods } from './api-contract.mjs';
 import { BrowserService } from './engine-service.mjs';
 import { desktopWorkspaces, workspaceSyncView } from './workspace-state.mjs';
 import { autoInstallSkillLinks } from './skill-links.mjs';
-import { socketPath, stateDir, tokenPath, adminTokenPath, pidPath } from './paths.mjs';
+import { socketPath, stateDir, tokenPath, adminTokenPath, pidPath, serviceEngineIdentity } from './paths.mjs';
 import { errorEnvelope } from './error-envelope.mjs';
 import { createNativeCdpAdapter } from './native-cdp-adapter.mjs';
 import { createNativeBrowserSurface, launchNativeBrowser } from './native-browser-host.mjs';
-import { persistentEngineExecutable, persistentExtensions, persistentProfile, preparePersistentProfile } from './native-browser-config.mjs';
+import { persistentEngineExecutable, persistentExtensionArgs, persistentProfile, preparePersistentProfile } from './native-browser-config.mjs';
 
 function listen(server) {
   return new Promise((resolve, reject) => {
@@ -143,8 +143,10 @@ export async function startApplication({ headless = false, mode = 'service', onS
       if ((await readFile(tokenPath, 'utf8').catch(() => '')).trim() === token)
         await unlink(tokenPath).catch(() => {});
       if ((await readFile(adminTokenPath, 'utf8').catch(() => '')).trim() === adminToken) await unlink(adminTokenPath).catch(() => {});
-      if (pidWritten && (await readFile(pidPath, 'utf8').catch(() => '')).trim() === String(process.pid))
+      if (pidWritten && (await readFile(pidPath, 'utf8').catch(() => '')).trim() === String(process.pid)) {
         await unlink(pidPath).catch(() => {});
+        await unlink(pidPath+'.engine').catch(() => {});
+      }
       const serverClosed = new Promise(resolve => server.close(resolve));
       server.closeAllConnections();
       try {
@@ -179,7 +181,7 @@ export async function startApplication({ headless = false, mode = 'service', onS
       executablePath: mode === 'chromium' ? await persistentEngineExecutable() : undefined,
       userDataDir: mode === 'chromium' ? persistentProfile : undefined,
       headless: mode === 'native' || headless,
-      args: mode === 'chromium' ? ['--load-extension=' + persistentExtensions, '--window-size=1240,860',
+      args: mode === 'chromium' ? [...persistentExtensionArgs, '--window-size=1240,860',
         ...(chromiumNetLog ? ['--log-net-log=' + chromiumNetLog, '--net-log-capture-mode=Default'] : []),
         ...(restoreSession ? ['--restore-last-session'] : []),
         ...(process.platform === 'linux' ? ['--class=open-browser', '--name=open-browser'] : [])] : [],
@@ -252,6 +254,9 @@ export async function startApplication({ headless = false, mode = 'service', onS
     }
     const temporaryPid = pidPath + '.' + process.pid;
     await writeFile(temporaryPid, String(process.pid) + '\n', { mode: 0o600, flag: 'wx' });
+    const temporaryEngine = temporaryPid+'.engine';
+    await writeFile(temporaryEngine,await serviceEngineIdentity(process.pid),{mode:0o600,flag:'wx'});
+    await rename(temporaryEngine,pidPath+'.engine');
     await rename(temporaryPid, pidPath);
     pidWritten = true;
     ready = true;

@@ -197,7 +197,7 @@ test('only the selected ordinary tab becomes manageable and ten handoffs retain 
   assert.ok(blocked.obstruction.obstructionBounds.width > 0);
   assert.ok(blocked.obstruction.dialogBounds.width > 0);
   await chosen.goto(origin.replace('127.0.0.1','localhost'));
-  await assert.rejects(api.workspace({method:'reattachPage', params:page}),{code:'origin_denied'});
+  assert.match((await api.workspace({method:'reattachPage', params:page})).text,/Sign in/);
   await chosen.goto(origin);
   const preview = await api.workspace({method:'previewFinish', params:{workspaceId:ws.workspaceId,keepPageIds:[]}});
   assert.deepEqual(preview.keptPageIds,[page.pageId]);
@@ -256,6 +256,10 @@ test('only the selected ordinary tab becomes manageable and ten handoffs retain 
   assert.equal(restoredFrame.controlGeneration,fresh.controlGeneration);
   const recovered = app.sharedContext.pages().find(p => p.url() === origin + '/resume');
   assert.equal(await recovered.evaluate(() => navigation.currentEntry.key),historyKey);
+  const url=origin.replace('127.0.0.1','localhost')+'/after-restart';
+  assert.deepEqual(await api.open({...bound,url,documentId:fresh.documentId,controlGeneration:fresh.controlGeneration}),
+    {workspaceId:bound.workspaceId,pageId:bound.pageId});
+  assert.match((await api.observe(bound)).text,/Sign in/);
   assert.deepEqual((await api.workspace({method:'getWorkspace'})).map(ws => ws.workspaceId),[restartWork.workspaceId]);
   assert.equal((await api.activity({method:'getRecoverySummary', params:{workspaceId:last.workspaceId}})).closeReason,'service_shutdown');
   assert.equal(history.pages[0].pageId,adoptedAgain.pageId);

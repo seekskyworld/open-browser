@@ -90,6 +90,11 @@ function keyboardTarget(tab, page, ref, binding) {
 }
 
 function nativeTargetState(kind) {
+  // Revalidate an opacity-zero select against the same label and hit-test
+  // rules at dispatch. Other actions keep the normal visibility requirement.
+  const styledSelect = kind === 'select'
+    ? `(node instanceof HTMLSelectElement && (${inspectDocument})({selectTarget:node}))`
+    : 'false';
   return `function(actionKind) {
     const node = this;
     const composedExcluded = selector => {
@@ -102,7 +107,8 @@ function nativeTargetState(kind) {
       return {code:'target_not_actionable'};
     const rect = node.getBoundingClientRect();
     const style = getComputedStyle(node);
-    if (!rect.width || !rect.height || style.visibility === 'hidden' || style.display === 'none' || Number(style.opacity) === 0)
+    if (!rect.width || !rect.height || style.visibility === 'hidden' || style.display === 'none' ||
+        (Number(style.opacity) === 0 && !${styledSelect}))
       return {code:'target_not_actionable'};
     // Label activation is semantic. Its box can contain inline caption spans
     // or overlap adjacent labels while Chromium still dispatches activation
@@ -942,7 +948,7 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
       } while (Date.now() < deadline && !signal?.aborted);
       return false;
     },
-    async navigate(tab, url, {timeoutMs = 15_000, allowedOrigins = [], popup = false} = {}) {
+    async navigate(tab, url, {timeoutMs = 15_000, allowedOrigins = [], freeNavigation = false, popup = false} = {}) {
       if (!tab?.targetId) throw Object.assign(new Error('Page target is unavailable'), {code:'native_target_unavailable'});
       const started = performance.now();
       const budget = () => {
@@ -958,6 +964,10 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
           throw Object.assign(new Error('Navigation timed out', {cause:error}), {code:'navigation_timeout'});
         throw error;
       };
+      // Adopted tabs may not have enabled Page events on this CDP session.
+      // Wait for a commit before accepting a redirect to any web origin.
+      await page.enablePageEvents?.(budget()).catch(navigationError);
+      const previousDocument = page.navigation?.documents;
       const result = await page.navigate(url, budget()).catch(navigationError);
       // Chromium aborts the document navigation when an attachment takes over.
       // Only a managed popup can finish without committing a document.
@@ -974,13 +984,15 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
         const info = await page.info(budget()).catch(navigationError);
         const current = await page.evaluate('location.href',budget()).catch(() => info.url);
         budget();
-        // A successful navigation may follow same-origin redirects. Accept
-        // the final document once it leaves the initial blank page while the
-        // service's origin policy continues to validate the resulting URL.
-        let currentOrigin = '';
-        try { currentOrigin = new URL(current).origin; } catch {}
-        if (current === expected || (current && current.startsWith(expected + '#')) ||
-            (currentOrigin && redirectOrigins.has(currentOrigin) && current !== 'about:blank')) return {...info, url:current};
+        // A redirected navigation must not accept the previous document
+        // while Chromium is still committing the replacement.
+        const actual = URL.parse(current);
+        const committed = !result?.loaderId || previousDocument === undefined ||
+          page.navigation.documents !== previousDocument;
+        const redirect = actual && ['http:', 'https:'].includes(actual.protocol) &&
+          !actual.username && !actual.password && (freeNavigation || redirectOrigins.has(actual.origin));
+        if (committed && (current === expected || current?.startsWith(expected + '#') || redirect))
+          return {...info, url:current};
         await new Promise(resolve => setTimeout(resolve, Math.min(25,budget().timeoutMs)));
       }
     },

@@ -14,6 +14,8 @@ After an unexpected exit, reopen the same profile. Check workspace → getWorksp
 3. **Act** with workspaceId, pageId, documentId, controlGeneration, unique operationId, actions, waitMs:3000 and observeAfter:"delta". For advanced syntax send only `{"describe":"wait"}`, "spatial", "workflow" or "all" to act.
 4. **Verify** the result. For queued, running or lost replies use activity → getOperation before retrying. Check files → listDownloads for kept + outputId. Finish via workspace → finishWorkspace.
 
+Use page → captureVisual for screenshots or recordVisual to record the target tab with audio. Audio is unredacted. Set `audio: false` at start for silent video. Stop before finishing the task and read the MP4 with files → readOutput.
+
 Use credentialRef for passwords. Hand off once for personal verification. On takeover await manual return.
 
 [Examples, tabs, keys and files](references/operations.en.md) · [Recovery](references/recovery.en.md)

@@ -1,6 +1,6 @@
 # Open Browser desktop packages
 
-The bundled engine is an [upstream Chromium snapshot](https://www.chromium.org/getting-involved/download-chromium/) pinned to 161.0.8217.0 (r1770805). This build is for evaluation. It does not follow the Chrome Stable channel or update itself. Install a newer open-browser build to receive engine fixes. Use a separate profile for evaluation because newer Chromium versions may migrate profile data.
+The bundled engine is built from patched Chromium source at 161.0.8217.0 (r1770805). This build is for evaluation. It does not follow the Chrome Stable channel or update itself. Install a newer open-browser build to receive engine fixes. Use a separate profile for evaluation because newer Chromium versions may migrate profile data.
 
 ## Install and start
 
@@ -18,7 +18,7 @@ Use the **Language** selector in the new-tab Agent Console or local web console 
 
 ## Build and verify
 
-Install Node.js 22 or later, Python 3, curl and tar. Run `npm ci` in the source checkout. `npm run build` selects the host platform. Portable archives can also be built on macOS.
+Install Node.js 22 or later, Python 3, curl and tar. Run `npm ci` in the source checkout. `npm run build` selects the host platform. Cross-packaging requires a native test engine plus the target engine directory and manifest copied together from the target machine under `.open-browser/engine/stable/`.
 
 | Target | Command | Output in `dist/` |
 | --- | --- | --- |
@@ -33,6 +33,36 @@ Install Node.js 22 or later, Python 3, curl and tar. Run `npm ci` in the source 
 macOS requires Xcode command line tools and a Developer ID Application certificate. Run `npm run browser:install` before building. Use an arm64 Node process for Apple Silicon and an x64 Node process on Intel, under Rosetta or on an x64 runner for the Intel package. For public releases run `npm run build:release-macos:arm64` and `npm run build:release-macos:x64`. These commands sign and notarize the app, staple its ticket, then sign, notarize and staple the final DMG. Verify both using `npm run release:verify-macos -- dist/open-browser.app` and `npm run release:verify-macos -- dist/open-browser-x64.app`.
 
 Verify the published checksums with `shasum -a 256 -c FILE.sha256` on macOS or Linux, or compare `Get-FileHash FILE -Algorithm SHA256` on Windows. Test the extracted portable bundle on its target system with `./node/bin/node verify.mjs .` or `.\node\node.exe verify.mjs .`. This starts a temporary service and extension, opens a local fixture and reads it through the CLI.
+
+## Required Chromium patches
+
+Both macOS architectures require the keychain patch and the [capture clock patch](../desktop/patches/chromium-macos-capture-clock.patch). It requests a temporary timer on the affected compositor while a capture holds a wakeful handle. Tabs can share a compositor. The last release restores the latest display ID.
+
+Windows and Linux x64 use the Aura video capture lock, request a redraw on the first wakeful capture and prevent app suspension for the duration. Verify locked displays separately on each OS. System sleep suspends the browser.
+
+Install the platform toolchain and put `depot_tools` on PATH. Windows requires Visual Studio C++ and the Windows SDK. Use `$env:CHROMIUM_SRC='D:\chromium\src'` in PowerShell. Linux requires build dependencies and a display or Xvfb. Use a separate, fully synced Chromium checkout at `9e1c716984a430f19d25b9f7ba02dc99d01f1a30`. Set `CHROMIUM_SRC` to its `src` root in your shell. The sync commands do not download Chromium or change its revision.
+
+```sh
+export CHROMIUM_SRC=/path/to/chromium/src
+npm run chromium:hooks
+```
+
+This optional setup applies the platform patches immediately and records the path in local Git hooks. Only enable it in a trusted checkout. Subsequent merges and rebases, including pulls that update the checkout, run the freshly pulled sync script. The hooks do not compile or install the app. Use `npm run chromium:hooks -- dev` for the Dev keychain. Use `npm run chromium:hooks -- off` to remove these hooks without reverting source changes.
+
+If you already use custom hooks, use `npm run chromium:pull` to fast-forward Open Browser and sync, or `npm run chromium:sync` to sync alone. Append `-- dev` for Dev. The script skips matching files and updates previously managed files. It stops on a different Chromium revision, staged edits or unrecognized changes in patch targets. A failed hook cannot undo a completed pull. Resolve the conflict and rerun sync.
+
+For a signed Apple Silicon build, put `depot_tools` on PATH. Check `xcrun metal --version` and install the compiler with `xcodebuild -downloadComponent MetalToolchain` if missing. From the Open Browser root run the following commands.
+
+```sh
+npm run build:stable
+node desktop/package-macos.mjs --arch arm64 --format dmg
+```
+
+With `CHROMIUM_SRC` set, builds sync patches, initialize GN, compile and run native tests without requiring hooks. Use `npm run browser:install` to prepare only the engine. With the variable unset only a matching verified cache can be reused. Launch and packaging check the build marker, architecture and binary hashes. Stock Chromium is never downloaded as a fallback. For Dev run `npm run build:dev`. Build profiles sequentially when sharing a Chromium checkout.
+
+Hosted CI checks source and patch rules. Dispatch the workflow from the default branch for full native tests on isolated self-hosted runners labeled `chromium` and the matching matrix target, with `CHROMIUM_SRC` and toolchains configured.
+
+For end-to-end testing, run the resulting Chromium executable in an isolated, windowed Dev profile with `OPEN_BROWSER_BACKGROUND_CAPTURE` unset. Enabling compatibility mode would mask a broken patch. Compare idle CPU and wakeups against the unpatched build. With macOS locked, all displays asleep and the system awake, check for changed pixels across successive screenshots and distinct decoded frames during recording. Overlap a screenshot with recording, then verify recovery after stop, cancellation and tab closure. Check both the timer and the idle-sleep assertion. A passing compositor unit test alone does not establish that new frames reach the capture client.
 
 ## macOS signing and release records
 

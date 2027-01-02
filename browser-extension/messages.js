@@ -2,6 +2,7 @@
 
 // English message IDs are the fallback text. Only project-owned copy is translated.
 globalThis.openBrowserChinese = Object.freeze({
+  "This browser profile is not connected to the local service. Open the profile running your agent tasks.": "当前浏览器资料未连接本地服务。请打开正在运行 Agent 任务的浏览器资料。",
   "New workspace name": "新工作区名称",
   "Create workspace and assign tab": "创建工作区并交给 Agent",
   "Language": "语言",
@@ -230,6 +231,8 @@ globalThis.openBrowserChinese = Object.freeze({
   "Last synced {0}": "上次同步 {0}",
   "Revoke {0} · {1}": "撤销 {0} · {1}",
   "Last capture · {0} · {1} · {2}": "最近画面采集 · {0} · {1} · {2}",
+  "Recording tab with audio · {0} · {1}": "正在录制此页及声音 · {0} · {1}",
+  "Recording tab · {0} · {1}": "正在录制此页 · {0} · {1}",
   "Files available for this task on {0}: {1}": "本任务在 {0} 可使用的新增文件数为 {1}",
   "Human · {0}": "人工 · {0}",
   "Workspaces: {0}": "{0} 个",
@@ -254,6 +257,7 @@ globalThis.openBrowserChinese = Object.freeze({
   "Expired": "已过期",
   "Service stopped": "服务已退出",
   "Canvas snapshot": "画布快照",
+  "Record tab": "录制标签页",
   "Screenshot": "截图",
   "Run workflow": "运行工作流",
   "Tab assigned": "已绑定标签页",

@@ -1,3 +1,4 @@
+import { canNavigate } from './network-policy.mjs';
 import { pageControl } from './page-control.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { PNG } from 'pngjs';
@@ -59,12 +60,15 @@ async function measure(session, contextId, guarded=false) {
   for(let j=0;j<doc.layout.nodeIndex.length;j++) {
     const node = doc.layout.nodeIndex[j], b = doc.layout.bounds[j];
     const [visibility,filter,reflection,backdrop,opacity] = doc.layout.styles[j].map(k=>strings[k]);
-    if(opacity==='0') hiddenNodes.add(node);
+    // A zero-alpha filter suppresses paint while keeping form controls
+    // discoverable for semantic input during a recording.
+    const filtered=sensitive.has(node) && filter==='opacity(0)';
+    if(opacity==='0' || filtered) hiddenNodes.add(node);
     if (strings[doc.nodes.nodeName[node]] === 'CANVAS' && b[2] > 0 && b[3] > 0 &&
         visibility === 'visible' && opacity !== '0' && !sensitive.has(node))
       canvases.push(doc.nodes.backendNodeId[node]);
     layout.push([doc.nodes.backendNodeId[node],b,doc.layout.paintOrders[j],visibility]);
-    if ([filter,reflection,backdrop].some(v=>v && v!=='none')) complexPaint=true;
+    if ([!filtered && filter,reflection,backdrop].some(v=>v && v!=='none')) complexPaint=true;
     if(sensitive.has(node)) masks.push({x:b[0]/viewport.zoom-viewport.scrollX-2,y:b[1]/viewport.zoom-viewport.scrollY-2,
       width:b[2]/viewport.zoom+4,height:b[3]/viewport.zoom+4});
   }
@@ -149,15 +153,22 @@ function redactImage(png,clip,masks) {
 // bounds. A moving control, overflowing glyph, or frame cannot paint its
 // visible content between the two layout measurements. The isolated world
 // keeps the stylesheet and DOM access independent of page JS prototypes.
-async function maskedCapture(session,contextId,clip,initial) {
+function maskScope(initial) {
   const selectors=['input','textarea','select','iframe','frame','object','embed','[data-open-browser-private]',
     '[contenteditable]:not([contenteditable="false" i])','[autocomplete*="cc-" i]','[autocomplete*="one-time-code" i]'];
   for(const host of initial.hosts) {
     if(!/^[a-z][a-z0-9-]*$/.test(host)) fail('visual_redaction_unavailable');
     selectors.push(host);
   }
-  const scope=':is('+selectors.join(',')+')';
-  const rule=scope+', '+scope+' *, '+scope+'::before, '+scope+'::after {opacity:0!important;transition:none!important}';
+  return ':is('+selectors.join(',')+')';
+}
+
+function maskRule(scope,paint='opacity:0') {
+  return scope+', '+scope+' *, '+scope+'::before, '+scope+'::after {'+paint+'!important;transition:none!important}';
+}
+
+async function maskedCapture(session,contextId,clip,initial) {
+  const rule=maskRule(maskScope(initial));
   const {result}=await session.send('Runtime.evaluate',{contextId,expression:`(() => {
     const sheet=new CSSStyleSheet();sheet.replaceSync(${JSON.stringify(rule)});
     document.adoptedStyleSheets=[...document.adoptedStyleSheets,sheet];return sheet;
@@ -175,6 +186,74 @@ async function maskedCapture(session,contextId,clip,initial) {
       functionDeclaration:'function(){ document.adoptedStyleSheets=document.adoptedStyleSheets.filter(sheet=>sheet!==this) }'})
       .catch(()=>{});
   }
+}
+
+// The recorder consumes the compositor directly. Suppress private paint before
+// its first frame and keep the guard in place until the encoder has stopped.
+export async function installRecordingMask(session,origin,durationMs) {
+  const contextId=await isolatedContext(session);
+  const initial=await measure(session,contextId);
+  const scope=maskScope(initial);
+  const rule=maskRule(scope,'filter:opacity(0)');
+  const {result}=await session.send('Runtime.evaluate',{contextId,expression:`(() => {
+    if (self.origin!==${JSON.stringify(origin)}) return null;
+    const sheet=new CSSStyleSheet();
+    sheet.replaceSync(${JSON.stringify(rule)});
+    const expected=sheet.cssRules[0].cssText;
+    document.adoptedStyleSheets=[...document.adoptedStyleSheets,sheet];
+    let intact=true;
+    const check=()=>intact &&= document.adoptedStyleSheets.includes(sheet) &&
+      sheet.cssRules.length===1 && sheet.cssRules[0].cssText===expected && !sheet.disabled;
+    // Fail closed even if a transient control overrides the mask and is
+    // removed before the final DOM snapshot. Inspect only changed subtrees.
+    const scope=${JSON.stringify(scope)};
+    function inspect(node) {
+      if (node.nodeType!==1 || !node.isConnected) return;
+      if (node.matches(scope) && getComputedStyle(node).filter!=='opacity(0)') intact=false;
+    }
+    const observer=new MutationObserver(changes=>{
+      if (!check()) return;
+      for (const change of changes) {
+        if (change.type==='attributes') inspect(change.target);
+        for (const node of change.addedNodes) {
+          if (node.nodeType!==1) continue;
+          inspect(node);
+          node.querySelectorAll(scope).forEach(inspect);
+        }
+      }
+    });
+    observer.observe(document,{childList:true,attributes:true,subtree:true});
+    let frame;
+    function watch(){if(check()) frame=requestAnimationFrame(watch)}
+    watch();
+    // A disconnected service must not leave the page permanently masked.
+    const expiry=setTimeout(remove,${durationMs+30000});
+    function remove(){
+      intact=false;
+      clearTimeout(expiry);
+      cancelAnimationFrame(frame);
+      observer.disconnect();
+      document.adoptedStyleSheets=document.adoptedStyleSheets.filter(s=>s!==sheet);
+    }
+    return {check,remove};
+  })()`});
+  const objectId=result.objectId;
+  if(!objectId) fail('visual_redaction_unavailable');
+  async function verify() {
+    await measure(session,contextId,true);
+    const {result}=await session.send('Runtime.callFunctionOn',{objectId,
+      functionDeclaration:'function(){return this.check()}'});
+    if(result.value!==true) fail('visual_redaction_unavailable');
+  }
+  async function remove() {
+    await session.send('Runtime.callFunctionOn',{objectId,functionDeclaration:'function(){this.remove()}'});
+  }
+  try {
+    await verify();
+    // Wait for a painted frame so the first sample cannot be the pre-mask surface.
+    await session.send('Page.captureScreenshot',{format:'jpeg',quality:1,fromSurface:true,captureBeyondViewport:false});
+    return {verify,remove};
+  } catch(error) { await remove().catch(()=>{});throw error; }
 }
 
 export function validateVisualAction(action) {
@@ -285,6 +364,8 @@ export class VisualPages {
 
   revokeHolds(ws,actor,origin) {
     for(const tab of ws.pages?.values() ?? []) {
+      const recording=tab.recording;
+      if(recording?.actor===actor && (!origin || recording.origin===origin)) recording.cancel?.();
       const hold=this.holds.get(tab);
       if(hold?.actor===actor && (!origin || hold.origin===origin)) hold.stop();
     }
@@ -310,7 +391,7 @@ export class VisualPages {
   permission(ws, {principalId,origin,allow}) {
     const u=URL.parse(origin);
     if(typeof principalId!=='string'||!principalId||principalId.length>160||typeof allow!=='boolean'||
-      !u||!['http:','https:'].includes(u.protocol)||u.origin!==origin||!ws.origins.has(origin)) fail('invalid_pixel_permission');
+      !u||!['http:','https:'].includes(u.protocol)||u.origin!==origin||!canNavigate(ws, origin)) fail('invalid_pixel_permission');
     this.revokeHolds(ws,principalId,origin);
     this.grantsFor(ws).set(JSON.stringify([principalId,origin]),allow ? {id:randomUUID(),explicit:true} : null);
     return {principalId,origin,allow};
@@ -321,7 +402,7 @@ export class VisualPages {
     if(pageControl(ws, tab).mode!==mode || ws.finishing) fail('stale_control');
     if(ws.pages.get(tab.id)!==tab || tab.page.isClosed()) fail('page_not_found');
     const url=URL.parse(tab.page.url());
-    if(!url || !['http:','https:'].includes(url.protocol)||url.username||url.password||!ws.origins.has(url.origin)) fail('origin_denied');
+    if(!url || !['http:','https:'].includes(url.protocol)||url.username||url.password||!canNavigate(ws, url.origin)) fail('origin_denied');
     if(typeof actor!=='string' || !actor) fail('forbidden');
     // Task access covers agent screenshots. Keep an epoch per caller and origin
     // so revocation invalidates in-flight captures, frames and held keys.

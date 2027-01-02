@@ -58,10 +58,10 @@ test('workspace observation and scoped network permissions in Chromium', async t
   const workspace = () => call('getWorkspace', {workspaceId: ws.workspaceId});
   const grant = (origin, scope, controlGeneration = ws.controlGeneration) =>
     call('grantOrigin', {workspaceId: ws.workspaceId, origin, scope, controlGeneration});
-  async function act(before, actions, observeAfter) {
+  async function act(before, actions, observeAfter, timeoutMs) {
     const operationId = randomUUID();
     const request = { ...handle, controlGeneration: before.controlGeneration, documentId: before.documentId,
-      operationId, actions, observeAfter };
+      operationId, actions, observeAfter, ...(timeoutMs && {timeoutMs}) };
     let receipt = await call('act', request);
     const deadline = Date.now() + 6000;
     while (['queued','running'].includes(receipt.state) && Date.now() < deadline) {
@@ -126,6 +126,48 @@ test('workspace observation and scoped network permissions in Chromium', async t
     assert.equal(receipt.phase, 'completed');
     assert.equal(receipt.totalSteps, 1);
     assert.match(receipt.observation.text, /green/);
+  });
+  await t.test('only a hit-testable native select over a painted label is exposed', async () => {
+    await livePage.evaluate(() => {
+      const box = document.createElement('div');
+      box.id = 'styled-selects';
+      const choice = (name, extra = '', style = '', face = 'English') => `
+        <label style="position:relative;display:inline-flex;width:100px;height:30px">
+          <select aria-label="${name}" style="position:absolute;inset:0;opacity:0;${style}" ${extra}>
+            <option value="en">English</option><option value="fr">Français</option>
+          </select>
+          <span aria-hidden="true" style="pointer-events:none;width:100%">${face}</span>
+        </label>`;
+      box.innerHTML = choice('Language') + choice('Disabled','disabled') + choice('Inert','inert') +
+        choice('Hidden','aria-hidden="true"') + choice('Private','data-open-browser-private') +
+        choice('No face','','','') + choice('No pointer','','pointer-events:none') +
+        choice('Hidden CSS','','visibility:hidden') + choice('Obscured','','','<b style="position:absolute;inset:0;pointer-events:auto">Cover</b>') +
+        '<div style="opacity:0">' + choice('Invisible parent') + '</div>' +
+        '<div style="position:absolute;left:-500px">' + choice('Offscreen') + '</div>';
+      box.onchange = e => { box.dataset.changes = (box.dataset.changes || '') + e.target.value; };
+      document.body.prepend(box);
+    });
+    try {
+      const full = await snapshot();
+      assert.deepEqual(full.elements.filter(el => el.role === 'combobox').map(el => el.name), ['Language','Select color']);
+      const locate = () => call('observe', {...handle, brief:true, expand:['options','geometry'],
+        locator:{role:'combobox',name:'Language'}});
+      const view = await locate();
+      assert.equal(view.match.status, 'unique');
+      const [select] = view.elements;
+      assert.equal(select.geometry.hit, true);
+      assert.deepEqual(select.options.map(item => item.value), ['en','fr']);
+      const receipt = await act(view, [{kind:'select',ref:select.ref,value:'fr'}], 'full');
+      assert.equal(receipt.state, 'completed', JSON.stringify(receipt.error));
+      assert.equal(await livePage.evaluate(() => document.querySelector('#styled-selects').dataset.changes), 'fr');
+      const stale = await locate();
+      await livePage.evaluate(() => { document.querySelector('#styled-selects span').hidden = true; });
+      const blocked = await act(stale, [{kind:'select',ref:stale.elements[0].ref,value:'en'}], 'full', 600);
+      assert.notEqual(blocked.state, 'completed');
+      assert.equal(await livePage.evaluate(() => document.querySelector('#styled-selects').dataset.changes), 'fr');
+    } finally {
+      await livePage.evaluate(() => document.querySelector('#styled-selects').remove());
+    }
   });
   await t.test('action delta reports visible changes after a bounded wait', async () => {
     const view = await snapshot(), button = view.elements.find(e => e.name === 'Next');

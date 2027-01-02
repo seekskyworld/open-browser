@@ -1,16 +1,37 @@
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { engineExecutable } from './runtime.mjs';
+import { buildProfile } from './build-profile.mjs';
+import { patches } from './engine-patches.mjs';
 import { macKeychainArgs, workerUrl } from './native-browser-config.mjs';
 import { chromiumPrivacyArgs } from './privacy-config.mjs';
 import { devtoolsEndpoint, DirectCdpConnection } from './direct-cdp.mjs';
 import { NativeTargetManager } from './native-cdp-driver.mjs';
 import { createNativePageFacade } from './native-page-facade.mjs';
 
+
+// Stock Mac Chromium stops receiving DisplayLink ticks when all displays sleep.
+// Keep the native clock by default. Opt-in compatibility uses bounded ticks
+// and excludes speculative toolbar pages that otherwise keep requesting them.
+export function backgroundCaptureArgs(args, headless, platform = process.platform,
+  mode = process.env.OPEN_BROWSER_BACKGROUND_CAPTURE) {
+  if (platform !== 'darwin' || headless || mode !== '1') return args;
+  const result = [...args];
+  for (const [flag, feature] of [
+    ['--enable-features=', 'ForceMacVSyncTimerForDebugging'],
+    ['--disable-features=', 'TopChromeWebUIPrerendering'],
+  ]) {
+    const index = result.findLastIndex(arg => arg.startsWith(flag));
+    if (index < 0) result.push(flag + feature);
+    else if (!result[index].slice(flag.length).split(',').includes(feature))
+      result[index] += ',' + feature;
+  }
+  return result;
+}
 
 // Newly signed Intel Chromium can spend over 90s starting under Rosetta.
 // Only the initial port wait gets this allowance, never CDP requests.
@@ -68,6 +89,9 @@ async function startBrowser({ executablePath, userDataDir, headless = true, args
   const ownedProfile = !userDataDir;
   const profile = userDataDir || await mkdtemp(path.join(os.tmpdir(), 'open-browser-native-profile-'));
   const portFile = path.join(profile, 'DevToolsActivePort');
+  const stamp = portFile + '.open-browser';
+  const identity = async () => JSON.stringify([patches(process.platform,buildProfile).marker,
+    process.arch, executable, await readFile(portFile,'utf8')]);
   let child;
   let connection;
   let reusedProcess = false;
@@ -86,6 +110,14 @@ async function startBrowser({ executablePath, userDataDir, headless = true, args
     await connection?.close().catch(() => {});
     connection = undefined;
     await rm(portFile, {force:true}).catch(() => {});
+  }
+  if (reusedProcess) {
+    const saved = await readFile(stamp,'utf8').catch(()=>null);
+    if (saved !== await identity()) {
+      await connection.close().catch(()=>{});
+      throw Object.assign(new Error('Quit the previous Chromium instance before switching engines.'),
+        {code:'engine_restart_required'});
+    }
   }
   let stderr = '', closed = false, childClosed;
   const cleanup = async () => {
@@ -110,7 +142,7 @@ async function startBrowser({ executablePath, userDataDir, headless = true, args
         '--no-first-run', '--no-default-browser-check', '--disable-sync',
         ...await macKeychainArgs(userDataDir),
         ...(headless ? ['--headless=new'] : []),
-        ...chromiumPrivacyArgs(), ...args,
+        ...backgroundCaptureArgs([...chromiumPrivacyArgs(), ...args], headless),
       ], {
         stdio: ['ignore', 'ignore', 'pipe'],
         // On Windows a non-detached child belongs to the service's
@@ -130,6 +162,11 @@ async function startBrowser({ executablePath, userDataDir, headless = true, args
       connection.on('error', () => {});
       await connection.connect({timeoutMs:remaining()});
       report('handshake');
+      if (!ownedProfile) {
+        const pending = stamp+'.'+process.pid;
+        await writeFile(pending,await identity(),{mode:0o600,flag:'wx'});
+        await rename(pending,stamp);
+      }
     }
     const targets = new NativeTargetManager({send: (method, params, sessionId, options) => connection.send(method, params, {...options, sessionId})});
     const dispatchedEvents = new WeakSet();
@@ -144,7 +181,10 @@ async function startBrowser({ executablePath, userDataDir, headless = true, args
       // process time to exit before cleanup escalates to a termination signal.
       if (childClosed) await Promise.race([childClosed, delay(3000, undefined, {ref:false})]);
       await cleanup();
-      if (!ownedProfile) await rm(portFile, {force:true}).catch(() => {});
+      if (!ownedProfile) {
+        await rm(portFile, {force:true}).catch(() => {});
+        await rm(stamp, {force:true}).catch(() => {});
+      }
     };
     return {
       process: child,
@@ -431,14 +471,16 @@ export class NativeBrowserContext extends EventEmitter {
   }
 
   async initialize() {
+    // The first restored target may belong to a different Chromium profile.
+    // Match the profile Chromium uses for new targets before attaching workers.
     const targets = await this.host.targets.listAllTargets();
-    for (const target of targets) {
-      if (this.isDefault && !this.targetBrowserContextId && target.browserContextId) {
-        this.targetBrowserContextId = target.browserContextId;
-        break;
-      }
+    if (this.isDefault && !this.targetBrowserContextId) {
+      const ids = new Set(targets.map(target => target.browserContextId).filter(Boolean));
+      if (ids.size > 1) throw new Error('Unable to identify the active Chromium profile');
+      this.targetBrowserContextId = ids.values().next().value;
     }
     await Promise.allSettled(targets.map(target => {
+      if (this.targetBrowserContextId && target.browserContextId !== this.targetBrowserContextId) return;
       if (target.type === 'page') return this.#page(target.targetId, target, {deferDomainInit: true});
       if (target.type === 'service_worker') return this.#worker(target.targetId, target);
       return Promise.resolve();
@@ -586,7 +628,11 @@ export class NativeBrowserSurface extends EventEmitter {
 }
 
 export async function createNativeBrowserSurface(host) {
+  // Resolve the owning profile before subscribing to target events. Chromium
+  // may restore several regular profiles, each with its own extension worker.
+  const {defaultBrowserContextId} = await host.connection.send('Target.getBrowserContexts');
   const context = new NativeBrowserContext(host, {isDefault: true});
+  context.targetBrowserContextId = defaultBrowserContextId;
   const browser = new NativeBrowserSurface(host, context);
   await context.initialize();
   return {browser, context};

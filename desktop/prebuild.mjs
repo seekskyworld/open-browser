@@ -1,5 +1,5 @@
 // Shared by the native build entry points and the source launcher. A failed
-// child throws before any compiler, archive writer or signing tool runs.
+// child throws before the desktop launcher, archive or signing steps run.
 import {execFileSync} from 'node:child_process';
 import {existsSync, mkdtempSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -19,12 +19,14 @@ try {
   const run = (...args) => execFileSync(process.execPath,args,{cwd:root,env,stdio:'inherit'});
   run('desktop/verify-version.mjs');
   const suites = [
-    'prebuild.test.mjs','native-browser-features.test.mjs','native-cdp-adapter.test.mjs',
+    'prebuild.test.mjs','chromium-integrity.test.mjs','native-browser-features.test.mjs','native-cdp-adapter.test.mjs',
     'page-observation.test.mjs','observation-boundaries.test.mjs','observation-layers.test.mjs','access-registry.test.mjs',
   ];
   const mac = process.platform === 'darwin';
-  const installed = mac && existsSync('/Applications/open-browser.app');
-  if (installed) env.OPEN_BROWSER_STABLE_SOURCE = '1';
+  const installed = mac && existsSync(path.join(root,'.open-browser/engine',process.env.OPEN_BROWSER_BUILD_PROFILE || 'stable'));
+  env.OPEN_BROWSER_BUILD_PROFILE = process.env.OPEN_BROWSER_BUILD_PROFILE || 'stable';
+  env.OPEN_BROWSER_TEST_ENGINE = '1';
+  if (installed && env.OPEN_BROWSER_BUILD_PROFILE === 'stable') env.OPEN_BROWSER_STABLE_SOURCE = '1';
   if (!mac || installed) {
     suites.push('downloads.test.mjs','downloads-origin.test.mjs','managed-popup.test.mjs',
       'ordinary-tabs.integration.test.mjs','tab-adoption.integration.test.mjs',
@@ -32,14 +34,16 @@ try {
       'chromium-host.test.mjs');
     if (mac) suites.push('console-upgrade.test.mjs','desktop-bar.test.mjs');
   } else {
-    console.warn('No installed signed macOS engine. Running core checks only. Re-run test:prebuild after installing the app for desktop integration coverage.');
+    console.warn('No prepared macOS engine. Running core checks only. Re-run test:prebuild after npm run browser:install for desktop integration coverage.');
   }
   // Node can silently ignore a missing file when other test paths match.
   for (const file of suites) {
     if (!existsSync(path.join(root,file))) throw new Error('Missing prebuild suite: '+file);
   }
   console.log('Prebuild checks:',suites.join(' '));
-  run('--test','--test-concurrency=2',...suites);
+  // Running concurrent browser fixtures can starve background popup and
+  // download timers. Keep the production deadlines in these tests.
+  run('--test','--test-concurrency=1',...suites);
 } finally {
   rmSync(state,{recursive:true,force:true,maxRetries:5});
 }

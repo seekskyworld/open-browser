@@ -2,7 +2,7 @@
 
 ## 调用方式
 
-本机 Chromium 使用原生 CDP。SDK、CLI、MCP 和服务端共享七个入口。`open`、`observe`、`act` 直接收参数。用 `workspace` 管理标签和任务，`page` 读取画布、处理对话框和截图，`files` 处理文件，`activity` 查能力、回执和事件。CLI 会话逐行传 `{"id":1,"method":"workspace","params":{"method":"getWorkspace"}}`。在同一资料和身份下使用 `--schema` 查分组，向组传 `{"method":"getWorkspace","describe":true}` 查参数。
+本机 Chromium 使用原生 CDP。SDK、CLI、MCP 和服务端共享七个入口。`open`、`observe`、`act` 直接收参数。用 `workspace` 管理标签和任务，`page` 读取画布、处理对话框、截图和录屏，`files` 处理文件，`activity` 查能力、回执和事件。CLI 会话逐行传 `{"id":1,"method":"workspace","params":{"method":"getWorkspace"}}`。在同一资料和身份下使用 `--schema` 查分组，向组传 `{"method":"getWorkspace","describe":true}` 查参数。
 
 - **使用普通标签**。在桌面资料中调用 `listOrdinaryTabs`，按用户指定的标题和来源匹配。匹配不唯一时先确认目标。用 `createWorkspace` 建立命名空工作区，传 `workspaceId` 和列出的 `tabId` 调用 `moveTabToWorkspace`，使用返回的页面句柄。页面导航后重新列出。手动交接可右键「交给 Agent」，输入名称新建任务或选择已有空任务。用 `getWorkspace` 找新任务，或用已保存的任务游标和 `kind:"page_bound"` 调用 `waitForEvent`。
 
@@ -25,7 +25,7 @@
 桌面版默认用 `fallback` 在受管页捕获输入。`getWorkspace` 返回的 `security.inputGuard` 表示输入保护方式。`native` 需要带输入保护补丁的 Chromium。两种模式都使用自研原生 CDP 驱动。
 
 
-单页授权绑定当前任务和站点。任务结束时原页自动保留。用 `previewFinish` 核对 `keptPageIds` 和 `closedPageIds`，将返回的 `previewId` 及原选择传入 `finishWorkspace`。遇到 `finish_preview_changed` 时重新预览。
+新建本机任务未指定来源清单时，默认允许 HTTP(S) 跨站跳转和重定向。需要限制站点时设置 `allowedOrigins`。单标签任务只能操作所选标签，调用 `open` 时带上最新的页面和文档句柄复用原页。任务结束时原页自动保留。用 `previewFinish` 核对 `keptPageIds` 和 `closedPageIds`，将返回的 `previewId` 及原选择传入 `finishWorkspace`。遇到 `finish_preview_changed` 时重新预览。
 
 出现 `observe.canvas` 时先调用 `canvasSnapshot`。可选的 `surfaces` 列出可见画布的标签和 CSS 坐标范围。没有语义数据且 `fallback.visualStatus` 为 `available` 时，直接用 `captureVisual` 获取新画面。画布范围不能作为控件引用。
 
@@ -96,9 +96,7 @@ PDF 查看器页面会在观察结果中返回 `document`。`status:loading` 表
 
 下载事件为 `origin_denied` 时，在 `getWorkspace.blockedOrigins` 核对实际文件来源。确认后用 `grantOrigin` 授予该来源的 `download` 权限，仅允许接收附件。再次下载前先检查已有文件。单标签授权不支持扩展来源。
 
-当 `observe` 返回 `blockedRequests` 或 `getWorkspace` 返回 `blockedOrigins` 时，先核对来源和资源类型。用户或 Agent 取得当前工作区控制权后，可用 `grantOrigin` 传入最新 `controlGeneration`、完整 `origin` 和 `scope`。`resource` 只放行图片、字体、样式和媒体，`navigation` 才允许文档和脚本等完整站点能力。授权后重新 `observe` 或重新执行原操作。
-
-<!-- source-sha256: 22764cde6b15c97f88d10a37071b6fa642febbe822b5588825eea7cbabc32671 -->
+当 `observe` 返回 `blockedRequests` 或 `getWorkspace` 返回 `blockedOrigins` 时，先核对来源和资源类型。非单标签工作区可用 `grantOrigin` 传入最新 `controlGeneration`、完整 `origin` 和 `scope`。`resource` 只放行图片、字体、样式和媒体，`navigation` 才允许文档和脚本等完整站点能力。人工接管期间等待交回，再重新 `observe` 并判断是否需要重试。
 
 ### 自定义日期范围
 
@@ -107,3 +105,17 @@ PDF 查看器页面会在观察结果中返回 `document`。`status:loading` 表
 后台标签页的动画可能暂停在透明状态。点击后找不到日期时，先在浏览器窗口内选中原工作区的该标签，无需把浏览器切到系统前台，等动画完成并重新观察。勿反复点击同一开关或根据屏幕坐标猜测日期。
 
 观察结果的 `overview.visibility` 为 `hidden` 且控件因后台动画不能使用时，用 `workspace` 的 `reattachPage` 传原 `workspaceId`、`pageId` 和 `activate: {documentId, controlGeneration}`，后两个值取自最新观察。确认返回 `visible`，等待动画结束并重新观察。默认不切换标签，不接管人工控制的页面。
+
+## 标签页录制
+
+有任务控制权限时，在 Agent 控制的标签页上使用 `page` 的 `recordVisual`。默认录制目标页的画面及声音，不采集麦克风、其他标签页或系统混音。画面遮挡不处理音频，嵌入内容的声音也可能录入。需要静音时在 start 传入 `audio: false`。回执的 `audio` 表示是否包含音轨，网页未播放声音时音轨可能是静音。录制期间 Chromium 可能向网页报告可见状态。用返回的录制 ID 查询或停止该段录制。以下为 CLI 会话示例。
+
+```jsonl
+{"id":1,"method":"page","params":{"method":"recordVisual","params":{"workspaceId":"w","pageId":"p","action":"start","durationMs":10000,"fps":30}}}
+{"id":2,"method":"page","params":{"method":"recordVisual","params":{"workspaceId":"w","pageId":"p","action":"status","recordingId":"r"}}}
+{"id":3,"method":"page","params":{"method":"recordVisual","params":{"workspaceId":"w","pageId":"p","action":"stop","recordingId":"r"}}}
+```
+
+请替换为实际的页面句柄和 recordingId。默认录制 60 秒，每秒最多 30 帧。实际帧率随负载和画面变化而浮动，静态画面可能只有少量帧。时长按毫秒传入，范围 1 至 300 秒，帧率支持 1 至 30。录制中可继续操作。结束任务前停止录制，或等待自动停止。状态为 `completed` 时核对 `frames` 和 `durationMs`，再用 `files` 的 `readOutput` 按返回的 `outputId` 读取 MP4。该文件属于任务输出，最大 128 MiB，保留 24 小时。录制期间隐藏表单控件、私有区域和内嵌框架。人工接管、页面导航、权限撤销或遮挡校验失败会丢弃未完成的录制。响应丢失时先核对任务输出。
+
+<!-- source-sha256: df53841ae21ec0316b06e6fca0c539fce7e20bc66c81b67e702206e996edf7ba -->

@@ -121,7 +121,7 @@ test('native host shares Skill workspaces, owns address navigation and cleans up
   assert.equal((await wire('workspace',{method:'captureVisual',params:{}})).status,400);
   assert.equal((await wire('workspace',{method:'createWorkspace',describe:true})).body.result.name,'createWorkspace');
   assert.deepEqual((await wire('workspace',{method:'getWorkspace'})).body.result,[]);
-  const workspace = await skillRequest(env, 'createWorkspace', { name: 'Skill 工作区' });
+  const workspace = await skillRequest(env, 'createWorkspace', { name: 'Skill 工作区', allowedOrigins:[firstOrigin] });
   assert.deepEqual((await hostCall('getWorkspace', workspace)).pages, []);
   const handle = await skillRequest(env, 'open', {
     workspaceId: workspace.workspaceId,

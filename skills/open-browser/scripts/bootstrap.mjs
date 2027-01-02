@@ -21,7 +21,7 @@ async function detached(command, args, options = {}) {
 
 async function startLocalBrowser(root) {
   const {wakeExisting} = await load(root, 'paths.mjs');
-  if (await wakeExisting()) return;
+  if (await wakeExisting(1000,true)) return;
   // Production Skill launches always use the direct CDP lifecycle.
   const browserEnv = {
     ...process.env,
@@ -48,8 +48,12 @@ async function startLocalBrowser(root) {
 
   if (process.platform === 'darwin' && process.env.OPEN_BROWSER_USE_SOURCE !== '1' &&
       process.env.OPEN_BROWSER_BUILD_PROFILE !== 'dev') {
-    for (const app of [path.join(root, 'dist/open-browser.app'), '/Applications/open-browser.app']) {
-      if (await isFile(path.join(app, 'Contents/MacOS/open-browser'))) return detached('open', ['-g', ...language, app]);
+    const {checkMacBundle} = await load(root,'runtime.mjs');
+    const name = process.arch === 'x64' ? 'open-browser-x64.app' : 'open-browser.app';
+    for (const app of [path.join(root,'dist',name), '/Applications/open-browser.app']) {
+      if (!await isFile(path.join(app,'Contents/MacOS/open-browser'))) continue;
+      try { await checkMacBundle(app); } catch { continue; }
+      return detached('open', ['-g', ...language, app]);
     }
   }
   const service = path.join(root, 'service.mjs');

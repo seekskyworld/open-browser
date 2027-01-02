@@ -1,3 +1,4 @@
+import { canNavigate } from './network-policy.mjs';
 import { perform } from './action-execution.mjs';
 // A template describes a site, semantic controls and success conditions. Runtime
 // bindings refer to grants previously issued by the local service.
@@ -78,7 +79,7 @@ export async function performWorkflow(service,ws,tab,params,op,fail) {
     if(op.cancel || op.controller.signal.aborted) fail('operation_cancelled');
     if(op.deadline !== undefined && Date.now() >= op.deadline) fail('run_timeout');
     service.requireControl(ws,params.controlGeneration,tab);
-    if(!ws.origins.has(origin) || URL.parse(tab.page.url())?.origin!==origin) fail('workflow_origin_changed');
+    if(!canNavigate(ws, origin) || URL.parse(tab.page.url())?.origin!==origin) fail('workflow_origin_changed');
   };
   receipt.state='running';
   receipt.phase='running';

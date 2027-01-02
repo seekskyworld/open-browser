@@ -1,3 +1,4 @@
+import { canNavigate } from './network-policy.mjs';
 import { pageControl } from './page-control.mjs';
 // Native desktop surface. Its pixel stream and input are private host calls.
 function reject(code) { throw Object.assign(new Error(code), { code }); }
@@ -6,13 +7,13 @@ function checkPage(ws, tab, documentId, generation) {
   if (ws.pages.get(tab.id) !== tab || tab.page.isClosed()) reject('page_not_found');
   if (pageControl(ws, tab).generation !== generation || !['agent', 'human'].includes(pageControl(ws, tab).mode)) reject('stale_control');
   if (tab.documentId !== documentId) reject('stale_observation');
-  if (!ws.origins.has(URL.parse(tab.page.url())?.origin)) reject('origin_denied');
+  if (!canNavigate(ws, URL.parse(tab.page.url())?.origin)) reject('origin_denied');
 }
 
 export async function refreshTitle(ws, tab) {
   const { documentId } = tab;
   const url = URL.parse(tab.page.url());
-  if (!url || !ws.origins.has(url.origin)) return '';
+  if (!url || !canNavigate(ws, url.origin)) return '';
   const raw = await (tab.nativePage?.title?.() ?? tab.page.title()).catch(() => '');
   if (tab.documentId !== documentId) return '';
   // Some title-less pages supply the address as a title. Hide URL credentials,
@@ -95,7 +96,7 @@ async function historyFor(ws, tab) {
   function entry(offset) {
     const item = entries[currentIndex + offset];
     const url = URL.parse(item?.url);
-    if (url && ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && ws.origins.has(url.origin))
+    if (url && ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && canNavigate(ws, url.origin))
       return {url:url.href, id:item.id};
   }
   const back = entry(-1), forward = entry(1), reload = entry(0);

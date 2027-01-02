@@ -2,18 +2,19 @@ import { ensurePageControl, hasPageTakeover, pageControl, workspaceControl } fro
 import { adoptTab, offerTab, listOrdinaryTabs, moveTab } from './tab-adoption.mjs';
 import { close as closeWorkspace, finish, finishDigest, previewFinish, handOff, returnToAgent } from './workspace-lifecycle.mjs';
 import { perform } from './action-execution.mjs';
-import { ServiceError, googleVerificationOrigin, allowedPageOrigin, clearFrameRefs, clearRefs, fail, managedPageNextAction, publicError, redact, requirePageOrigin, stringParam, webOrigin, workspaceView } from './workspace-state.mjs';
+import { ServiceError, googleVerificationOrigin, allowedPageOrigin, documentOrigins, clearFrameRefs, clearRefs, fail, managedPageNextAction, publicError, redact, requirePageOrigin, stringParam, webOrigin, workspaceView } from './workspace-state.mjs';
 import {workflowRequest,workflowOrigin,performWorkflow} from './site-workflow.mjs';
 import { agentMethods, capabilityProfiles, limits } from './api-contract.mjs';
 import {UploadGrants} from './uploads.mjs';
 import {discardDialog, respondDialog} from './page-dialogs.mjs';
+import { recordVisual } from './page-recording.mjs';
 import { VisualPages, visualActions, validateVisualAction } from './visual-page.mjs';
 import { createNativeCdpAdapter, installNativeNetworkPolicy } from './native-cdp-adapter.mjs';
 import { profileId as serviceProfileId } from './paths.mjs';
 import { WorkspaceDownloads } from './downloads.mjs';
 import { WorkspaceScheduler } from './scheduler.mjs';
 import { comparisonText, readDocumentSummary } from './page-observation.mjs';
-import { blockedRequests, recordBlocked, rememberBlock } from './network-policy.mjs';
+import { blockedRequests, recordBlocked, canNavigate, rememberBlock } from './network-policy.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -391,7 +392,11 @@ export class BrowserService {
       case 'keepDownload':
         if (this.actors.getStore() !== 'desktop') fail('forbidden');
         return ws.downloads.keep(params.downloadId);
-      case 'visualStatus': return {lastCapture:ws.lastVisualCapture || null};
+      case 'visualStatus': {
+        const active=ws.pages.get(params.pageId)?.recording;
+        return {lastCapture:ws.lastVisualCapture || null,
+          ...(active?.stop && {recording:{principalId:active.actor,origin:active.origin,audio:active.info.audio}})};
+      }
       case 'grantOrigin': {
         if (ws.singleTab) fail('single_tab_scope');
         if (params.controlGeneration !== workspaceControl(ws).generation || !['agent', 'human'].includes(workspaceControl(ws).mode)) fail('stale_control');
@@ -407,6 +412,9 @@ export class BrowserService {
         return { origin, scope: params.scope, granted: true };
       }
       case 'setPixelPermission': return this.visual.permission(ws,params);
+      case 'recordVisual': return this.enqueue(ws, () =>
+        recordVisual(this,ws,this.tab(ws,params.pageId),this.actors.getStore(),params),
+        {kind:'recordVisual',pageId:params.pageId});
       case 'captureVisual': return this.enqueue(ws, async () => {
         const frame=await this.visual.capture(ws,this.tab(ws,params.pageId),this.actors.getStore(),params,'agent');
         this.store.event(ws.owner,ws.id,'visual_capture','completed',null,null,frame);
@@ -443,11 +451,17 @@ export class BrowserService {
           const tab = this.tab(ws, params.pageId);
           this.requireControl(ws, params.controlGeneration, tab);
           if (params.documentId !== tab.documentId) fail('stale_document');
-          if (clientId !== ws.owner || ws.singleTab || !tab.createdByAgent) fail('forbidden');
-          if (!allowedPageOrigin(ws,tab) || !ws.origins.has(webOrigin(params.url))) fail('origin_denied');
+          const reusable = ws.singleTab ? ws.freeNavigation : tab.createdByAgent;
+          if (clientId !== ws.owner || !reusable) fail('forbidden');
+          requirePageOrigin(ws, tab);
+          const origin = webOrigin(params.url);
+          if (!canNavigate(ws, origin)) {
+            rememberBlock(ws, origin, 'navigation', 'document', 'origin_denied');
+            fail('origin_denied');
+          }
           if (tab.dialog || tab.needsSubmissionReview || ws.credentialRequests.has(tab.id)) fail('target_not_actionable');
           this.checkSearchRetry(clientId, params.url);
-          await this.nativeAdapter.navigate(tab, params.url, {allowedOrigins:[...ws.origins]});
+          await this.nativeAdapter.navigate(tab, params.url, {allowedOrigins:[...ws.origins], freeNavigation:ws.freeNavigation});
           await refreshTitle(ws,tab);
           return {workspaceId:ws.id,pageId:tab.id};
         }, {kind:'open',pageId:params.pageId});
@@ -541,12 +555,16 @@ export class BrowserService {
     }
   }
 
-  async create({ profileId, name = '', agentName = 'Agent', allowedOrigins = [], resourceOrigins = [], networkMode = 'strict' }, owner, workspaceId = randomUUID()) {
+  async create({ profileId, name = '', agentName = 'Agent', allowedOrigins = [], resourceOrigins = [], networkMode }, owner, workspaceId = randomUUID()) {
     if (profileId !== undefined && profileId !== serviceProfileId) fail('profile_mismatch');
     if (typeof name !== 'string' || !name.trim()) fail('task_name_required');
     if (name.length > 120 || !Array.isArray(allowedOrigins)
         || allowedOrigins.length > 32) fail('invalid_params');
     if (typeof agentName !== 'string' || [...agentName].length > 80) fail('invalid_params');
+    // Only the local desktop profile defaults to unrestricted web navigation.
+    const freeNavigation = !!this.sharedContext && owner === 'local' && networkMode !== 'strict' &&
+      allowedOrigins.length === 0 && resourceOrigins?.length === 0;
+    if (networkMode === undefined) networkMode = freeNavigation ? 'browser' : 'strict';
     if (!['strict','browser'].includes(networkMode)) fail('invalid_params');
     const displayName = agentName.replace(/[\p{Cc}\p{Bidi_Control}\u2028\u2029]+/gu, ' ').trim() || 'Agent';
     const origins = new Set(allowedOrigins.map(webOrigin));
@@ -557,7 +575,7 @@ export class BrowserService {
     const { context, browserContextId } = this.sharedContext
       ? { context: this.sharedContext } : await this.allocateContext();
     try {
-      const ws = { id: workspaceId, owner, name, agentName: displayName, context, browserContextId, origins, networkMode, mode: 'agent',
+      const ws = { id: workspaceId, owner, name, agentName: displayName, context, browserContextId, origins, networkMode, freeNavigation, mode: 'agent',
         resourceOrigins: resources, downloadOrigins: new Set(), blockedOrigins: new Map(), inputGuardMode: this.inputGuardMode || (this.sharedContext ? 'unavailable' : 'not_required'), generation: randomUUID(), control: new AbortController(), pages: new Map(), operations: new Map(), credentials: new Map(),
         tail: Promise.resolve(), lanes: new Map(), pending: 0, handoff: null, lastActiveAt: Date.now(),
         inputTail: Promise.resolve(), inputPending: 0,
@@ -621,7 +639,10 @@ export class BrowserService {
     const targetOrigin = webOrigin(url);
     if (!Array.isArray(allowedOrigins) || allowedOrigins.length > 32) fail('invalid_params');
     this.checkSearchRetry(owner, url);
-    const origins = [...new Set([targetOrigin, ...allowedOrigins])];
+    // open() seeds the first site in open(ws, ...). Only caller-supplied
+    // restrictions should force a site list for a local task.
+    const origins = allowedOrigins.length || params.resourceOrigins?.length
+      ? [...new Set([targetOrigin, ...allowedOrigins])] : [];
     const created = await this.create({ ...params, allowedOrigins: origins, networkMode: 'browser' }, owner);
     const ws = this.workspaces.get(created.workspaceId);
     if (!ws) fail('workspace_unavailable');
@@ -716,6 +737,7 @@ export class BrowserService {
       tab.verification = challenge;
       if (challenge) {
         ws.securityChallenge = challenge;
+        for (const page of ws.pages.values()) page.recording?.cancel?.('human_verification_required');
         this.store.event(ws.owner, ws.id, 'security', 'human_verification_required', null, null, {pageId:tab.id});
       } else if (previous && ws.securityChallenge === previous) {
         ws.securityChallenge = [...ws.pages.values()].find(t => t.verification)?.verification ?? null;
@@ -754,6 +776,7 @@ export class BrowserService {
       tab.documentInfo = pdfUrl(url) ? {kind:'pdf', status:'loading', origin:URL.parse(url)?.origin} :
         (pdfViewerUrl(url) && tab.documentInfo?.kind === 'pdf' ? tab.documentInfo : undefined);
       checkVerification(url);
+      tab.recording?.cancel?.();
       tab.documentId = randomUUID();
       tab.keyReleaseUnknown=false;
       void this.visual.release(tab).catch(()=>{});
@@ -813,6 +836,7 @@ export class BrowserService {
       // be in flight while a target is closing. Its completion must not leave
       // a listener attached to the adapter connection after unregister.
       tab.consoleClosing = true;
+      tab.recording?.cancel?.();
       void this.visual.release(tab).catch(()=>{});
       // A native Target.targetDestroyed event may be delivered after the
       // service has begun shutdown. ReceiptStore is closed only after the
@@ -867,10 +891,10 @@ export class BrowserService {
           catch { sourceOrigin = ''; }
         }
         // Runtime events are emitted for every frame in a target. Keep only
-        // sources explicitly allowed by this workspace. An unknown source is
+        // the current origin and explicitly allowed sources. An unknown source is
         // dropped rather than being attributed to the top-level document.
         if (this.stopped || ws.pages.get(tab.id) !== tab || tab.page.isClosed() ||
-            !pageOrigin || !sourceOrigin || !ws.origins.has(sourceOrigin)) return;
+            !pageOrigin || !sourceOrigin || (sourceOrigin !== pageOrigin && !ws.origins.has(sourceOrigin))) return;
         const sequence = ++tab.consoleSequence;
         const safe = {
           sequence,
@@ -1055,7 +1079,7 @@ export class BrowserService {
     if (ws.singleTab) fail('single_tab_scope');
     const origin = webOrigin(url);
     if (!ws.origins.size && !ws.resourceOrigins.has(origin)) ws.origins.add(origin);
-    if (!ws.origins.has(origin)) {
+    if (!canNavigate(ws, origin)) {
       rememberBlock(ws, origin, 'navigation', 'document', 'origin_denied');
       fail('origin_denied');
     }
@@ -1168,7 +1192,7 @@ export class BrowserService {
         tab.nativeDialogCleanup = await this.nativeAdapter.attachDialogs(tab, dialog => {
           const origin = URL.parse(tab.page.url() || tab.nativePage?.targetInfo?.url)?.origin;
           const op = [...ws.jobs].find(job => job.pageId === tab.id && job.dispatched);
-          if (!op || tab.dialog || pageControl(ws, tab).mode !== 'agent' || !ws.origins.has(origin)) {
+          if (!op || tab.dialog || pageControl(ws, tab).mode !== 'agent' || !canNavigate(ws, origin)) {
             void dialog.handle({accept:false}).catch(() => {});
             return;
           }
@@ -1200,7 +1224,7 @@ export class BrowserService {
         if (job) this.checkSearchRetry(ws.owner, url);
         if (popup) tab.initialPopup = {opener:popup.opener, marker};
         const result = await this.nativeAdapter.navigate(tab, url, {
-          timeoutMs:15000, allowedOrigins:[...ws.origins], popup:!!popup,
+          timeoutMs:15000, allowedOrigins:[...ws.origins], freeNavigation:ws.freeNavigation, popup:!!popup,
         });
         if (popup && result?.isDownload) {
           popup.check();
@@ -1423,7 +1447,7 @@ export class BrowserService {
       if(tab.documentId!==documentId || ws.pages.get(tab.id)!==tab || tab.page.isClosed() ||
           (frameControls && tab.frameRevision!==frameRevision)) fail('stale_observation');
     };
-    const origins = [...ws.origins];
+    const origins = documentOrigins(ws, tab);
     const actor = this.actors.getStore();
     // Previewing a page must not replace the live controller's frame bindings.
     const frameResult = (frameControls || includeFrames)
@@ -1643,14 +1667,14 @@ export class BrowserService {
   }
 
   async desktopNavigate(ws, { pageId, action, url }, newTab) {
-    if (ws.singleTab && (newTab || (url && !ws.origins.has(webOrigin(url))))) fail('single_tab_scope');
+    if (ws.singleTab && (newTab || (url && !canNavigate(ws, webOrigin(url))))) fail('single_tab_scope');
     const tab = newTab ? null : this.tab(ws, pageId);
     if (newTab) action = 'go';
     if (!['go', 'back', 'forward', 'reload'].includes(action) ||
         (action !== 'go' && url !== undefined)) fail('invalid_params');
     const origin = action === 'go' ? webOrigin(stringParam(url, 65536)) : null;
     if (newTab) {
-      ws.origins.add(origin);
+      if (!ws.freeNavigation) ws.origins.add(origin);
       return this.open(ws, url, undefined, undefined, true);
     }
     const { controlGeneration } = await this.takePage(ws, pageId, false);
@@ -1658,7 +1682,7 @@ export class BrowserService {
       if (tab) this.tab(ws, tab.id);
       // Only an explicitly typed address grants a new origin. Redirects and
       // subresources still pass through the existing workspace network rules.
-      if (origin) ws.origins.add(origin);
+      if (origin && !ws.freeNavigation) ws.origins.add(origin);
       try { return await navigatePage(ws, tab, action, url, check); }
       catch (error) {
         if (error.code) throw error;
@@ -1675,7 +1699,7 @@ export class BrowserService {
       !tab.page.isClosed() && tab.documentId===documentId && ![...ws.pages.values()].some(t=>t.dialog);
     if (!current() || ticket.checking) return;
     const url=URL.parse(tab.page.url());
-    if (!url || !ws.origins.has(url.origin) || url.origin!==ticket.origin ||
+    if (!url || !canNavigate(ws, url.origin) || url.origin!==ticket.origin ||
         (ticket.provider==='google' && url.pathname!=='/search')) return;
     ticket.checking=true;
     // A successful main-document response must be followed by a quiet page.

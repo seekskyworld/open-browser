@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { observationDelta, observationStateKeys } from './page-observation.mjs';
-import { rememberBlock } from './network-policy.mjs';
-import { fail, requirePageOrigin, webOrigin } from './workspace-state.mjs';
+import { canNavigate, rememberBlock } from './network-policy.mjs';
+import { documentOrigins, fail, requirePageOrigin, webOrigin } from './workspace-state.mjs';
 
 async function trackNavigation(tab, receipt) {
   const page = tab.nativePage || tab.page?.nativePage;
@@ -83,7 +83,7 @@ async function performNativeBasicAction(service, ws, tab, action, op, documentId
     const target = await adapter.linkTarget?.(tab, nativeRef);
     if (target) {
       const targetOrigin = webOrigin(target);
-      if (!ws.origins.has(targetOrigin)) {
+      if (!canNavigate(ws, targetOrigin)) {
         rememberBlock(ws, targetOrigin, 'navigation', 'document', 'origin_denied');
         fail('origin_denied');
       }
@@ -205,7 +205,7 @@ async function performNativeWait(service, ws, tab, action, op, documentId, contr
     const stepTimeoutMs = Math.max(1, Math.min(deadline - Date.now(), op.deadline === undefined ? Infinity : op.deadline - Date.now()));
     const matched = action.download ? keptDownload(ws,op,action.download) : action.navigation
       ? hasNavigated()
-      : await adapter.waitForCondition(tab, [...ws.origins], action, {timeoutMs: stepTimeoutMs, signal: op.controller.signal});
+      : await adapter.waitForCondition(tab, documentOrigins(ws, tab), action, {timeoutMs: stepTimeoutMs, signal: op.controller.signal});
     if (op.cancel) fail('operation_cancelled');
     if (matched) return true;
     ensureBudget(op);

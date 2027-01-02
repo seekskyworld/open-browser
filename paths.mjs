@@ -18,7 +18,12 @@ export { buildProfile };
 export const {stateDir, socketPath, tokenPath, pidPath} = pathsForProfile(profileId);
 export const adminTokenPath = path.join(stateDir, 'open-browser-admin.token');
 
-export async function wakeExisting(timeoutMs = 1000) {
+export async function serviceEngineIdentity(pid) {
+  const {patches} = await import('./engine-patches.mjs');
+  return [pid,process.arch,patches(process.platform,buildProfile).marker].join(' ');
+}
+
+export async function wakeExisting(timeoutMs = 1000, requireCurrent = false) {
   try {
     const {readFile} = await import('node:fs/promises');
     const {connect} = await import('node:net');
@@ -32,7 +37,15 @@ export async function wakeExisting(timeoutMs = 1000) {
       probe.once('error', () => resolve(false));
     });
     if (!active) return false;
-    process.kill(pid, 'SIGUSR2');
+    if (requireCurrent) {
+      const saved = await readFile(pidPath+'.engine','utf8').catch(()=>null);
+      if (saved !== await serviceEngineIdentity(pid))
+        throw Object.assign(new Error('Quit the previous Open Browser before switching engines.'),{code:'engine_restart_required'});
+    }
+    if (process.platform !== 'win32') process.kill(pid, 'SIGUSR2');
     return true;
-  } catch { return false; }
+  } catch (error) {
+    if (error.code === 'engine_restart_required') throw error;
+    return false;
+  }
 }

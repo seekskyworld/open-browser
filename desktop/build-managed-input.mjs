@@ -35,4 +35,4 @@ run(tests, ['--gtest_filter=SyntheticMouseEventTest.OpenBrowserInputGuard']);
 const engine = path.join(src, out, windows ? 'chrome.exe' : process.platform === 'darwin'
   ? 'Chromium.app/Contents/MacOS/Chromium' : 'chrome');
 if (!existsSync(engine)) throw Error('Chromium build did not produce ' + engine);
-console.log('Dev engine for OPEN_BROWSER_DEV_CHROMIUM:', engine);
+console.log('Standalone Chromium input experiment (outside desktop builds):', engine);
